@@ -1483,6 +1483,7 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     flag!("-ptx", DoCompilation),
     take_arg!("-rdc", OsString, CanBeSeparated(b'='), PreprocessorArgument),
     flag!("-save-temps", UnhashedFlag),
+    take_arg!("-std", OsString, Separated, PassThrough),
     take_arg!("-t", OsString, CanBeSeparated, Unhashed),
     take_arg!("-t=", OsString, Concatenated, Unhashed),
     take_arg!("-time", OsString, CanBeSeparated, TooHard),
@@ -2365,7 +2366,11 @@ mod test {
 
     #[test]
     fn test_parse_long_std() {
-        for std in [&["--std", "c++17"][..], &["--std=c++17"][..]] {
+        for std in [
+            &["--std", "c++17"][..],
+            &["--std=c++17"][..],
+            &["-std", "c++17"][..],
+        ] {
             let mut args = stringvec!["-c", "foo.cu", "-o", "foo.o"];
             args.extend(std.iter().map(|s| s.to_string()));
             let a = match parse_arguments_gcc(args) {
@@ -2373,7 +2378,7 @@ mod test {
                 o => panic!("Got unexpected parse result: {:?}", o),
             };
             assert_eq!(Some("foo.cu"), a.input.to_str());
-            assert!(a.common_args.contains(&"--std".into()));
+            assert!(a.common_args.contains(&"c++17".into()));
         }
     }
 
