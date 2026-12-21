@@ -375,6 +375,8 @@ static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
         "CPLUS_INCLUDE_PATH",
         "OBJC_INCLUDE_PATH",
         "OBJCPLUS_INCLUDE_PATH",
+        "EMCC_CFLAGS",
+        "EMCC_STRICT",
     ]
     .iter()
     .map(OsStr::new)
@@ -1538,6 +1540,33 @@ mod test {
             key(&path),
             "the key must follow the input file's mtime when it contains __TIMESTAMP__"
         );
+    }
+
+    #[test]
+    fn test_preprocessor_cache_entry_hash_key_emcc_env_vars() {
+        let mut input = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut input, b"int x;\n").unwrap();
+        let key = |env_vars: &[(OsString, OsString)]| {
+            preprocessor_cache_entry_hash_key(
+                "compiler-digest",
+                Language::C,
+                &[],
+                &[],
+                None,
+                env_vars,
+                input.path(),
+                false,
+                false,
+                PreprocessorCacheModeConfig::activated(),
+                &[],
+                false,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        for var in ["EMCC_CFLAGS", "EMCC_STRICT"] {
+            assert_ne!(key(&[]), key(&[(var.into(), "something".into())]));
+        }
     }
 
     #[test]
