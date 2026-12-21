@@ -1824,6 +1824,41 @@ counted_array!(static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("-ccbin", OsString, CanBeSeparated(b'='), Detect_PassThrough),
 ]);
 
+/// Variables the server process sets for itself when it is spawned.
+///
+/// The server must not hand these on: a compiler that runs `sccache` itself -
+/// emcc through `EM_COMPILER_WRAPPER`, say - would start that `sccache` with
+/// `SCCACHE_START_SERVER=1`, and it would refuse its command line.
+pub(crate) const SERVER_ONLY_ENV_VARS: &[&str] =
+    &["SCCACHE_START_SERVER", "SCCACHE_STARTUP_NOTIFY"];
+
+/// The environment a compiler detection probe runs with: the server's own,
+/// without [`SERVER_ONLY_ENV_VARS`], with the client's on top.
+pub(crate) fn detection_env<I>(
+    server_env: I,
+    client_env: &[(OsString, OsString)],
+) -> Vec<(OsString, OsString)>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    server_env
+        .into_iter()
+        .filter(|(k, _)| !SERVER_ONLY_ENV_VARS.iter().any(|v| k == OsStr::new(v)))
+        .chain(client_env.iter().cloned())
+        .collect()
+}
+
+/// A command for a compiler detection probe, with [`detection_env`].
+pub(crate) fn new_detection_command<T: CommandCreatorSync>(
+    creator: &T,
+    executable: &Path,
+    client_env: &[(OsString, OsString)],
+) -> T::Cmd {
+    creator
+        .clone()
+        .new_command_with_env(executable, detection_env(env::vars_os(), client_env))
+}
+
 /// Ask `executable` for the version of the assembler it would run.
 ///
 /// Going through the compiler rather than looking for `as` ourselves means the
@@ -1837,11 +1872,10 @@ async fn assembler_version<T>(
 where
     T: CommandCreatorSync,
 {
-    let mut cmd = creator.clone().new_command_sync(executable);
+    let mut cmd = new_detection_command(creator, executable, env);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .envs(env.iter().map(|s| (&s.0, &s.1)))
         .args(extra_args)
         .arg("-Wa,--version")
         // Empty input from stdin and the object to stdout, so that asking for a
@@ -1887,10 +1921,9 @@ async fn assembler_path<T>(
 where
     T: CommandCreatorSync,
 {
-    let mut cmd = creator.clone().new_command_sync(executable);
+    let mut cmd = new_detection_command(creator, executable, env);
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .envs(env.iter().map(|s| (&s.0, &s.1)))
         .args(extra_args)
         .arg("-print-prog-name=as");
     trace!("assembler_path: {:?}", cmd);
@@ -2081,10 +2114,8 @@ compiler_version=__VERSION__
     let executable = executable.as_ref();
     let resolved_executable = resolve_compiler_avoiding_wrapper(executable, &env);
 
-    let mut cmd = creator.clone().new_command_sync(&resolved_executable);
-    cmd.stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .envs(env.iter().map(|s| (&s.0, &s.1)));
+    let mut cmd = new_detection_command(&creator, &resolved_executable, &env);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     // Iterate over all the arguments for compilation and extract
     // any that are required for any valid execution of the compiler.
@@ -2734,6 +2765,29 @@ mod test {
             .unwrap()
             .0;
         assert_eq!(CompilerKind::C(CCompilerKind::Nvcc), c.kind());
+    }
+
+    #[test]
+    fn test_detection_env_drops_server_only_vars() {
+        let server = vec![
+            (OsString::from("SCCACHE_START_SERVER"), OsString::from("1")),
+            (
+                OsString::from("SCCACHE_STARTUP_NOTIFY"),
+                OsString::from("/x/sock"),
+            ),
+            (OsString::from("PATH"), OsString::from("/server/bin")),
+            (OsString::from("HOME"), OsString::from("/home/server")),
+        ];
+        let client = vec![(OsString::from("PATH"), OsString::from("/client/bin"))];
+        let env = detection_env(server, &client);
+        assert!(
+            !env.iter()
+                .any(|(k, _)| SERVER_ONLY_ENV_VARS.iter().any(|v| k == OsStr::new(v)))
+        );
+        assert!(env.contains(&(OsString::from("HOME"), OsString::from("/home/server"))));
+        // The client's value comes last, so it wins once the command applies them in order.
+        let last_path = env.iter().rev().find(|(k, _)| k == "PATH").unwrap();
+        assert_eq!(OsStr::new("/client/bin"), last_path.1);
     }
 
     #[test]

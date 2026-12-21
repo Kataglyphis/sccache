@@ -16,7 +16,7 @@ use crate::compiler::args::*;
 use crate::compiler::c::{ArtifactDescriptor, CCompilerImpl, CCompilerKind, ParsedArguments};
 use crate::compiler::{
     CCompileCommand, Cacheable, ColorMode, CompileCommand, CompilerArguments, Language,
-    SingleCompileCommand, clang, gcc, write_temp_file,
+    SingleCompileCommand, clang, gcc, new_detection_command, write_temp_file,
 };
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::{OsStrExt, encode_path, env_var_name_matches, run_input_output};
@@ -212,7 +212,7 @@ where
         write_temp_file(pool, "test.c".as_ref(), b"#include \"test.h\"\n".to_vec()).await?;
 
     let exe = exe.to_os_string();
-    let mut creator = creator.clone();
+    let creator = creator.clone();
     let pool = pool.clone();
 
     let header = tempdir.path().join("test.h");
@@ -225,7 +225,7 @@ where
         .await?
         .context("Failed to write temporary file")?;
 
-    let mut cmd = creator.new_command_sync(&exe);
+    let mut cmd = new_detection_command(&creator, Path::new(&exe), &env);
     // clang.exe on Windows reports the same set of built-in preprocessor defines as clang-cl,
     // but it doesn't accept MSVC commandline arguments unless you pass --driver-mode=cl.
     // clang-cl.exe will accept this argument as well, so always add it in this case.
@@ -235,9 +235,6 @@ where
     cmd.args(&["-nologo", "-showIncludes", "-c", "-Fonul", "-I.", "-E"])
         .arg(&input)
         .current_dir(tempdir.path());
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
     trace!("detect_showincludes_prefix: {:?}", cmd);
 
     let output = run_input_output(cmd, None).await?;
