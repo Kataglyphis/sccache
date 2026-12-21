@@ -1443,6 +1443,7 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("--ptxas-options", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("--relocatable-device-code", OsString, CanBeSeparated(b'='), PreprocessorArgument),
     flag!("--save-temps", UnhashedFlag),
+    take_arg!("--std", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("--system-include", PathBuf, CanBeSeparated(b'='), PreprocessorArgumentPath),
     take_arg!("--threads", OsString, CanBeSeparated(b'='), Unhashed),
     take_arg!("--time", OsString, CanBeSeparated, TooHard),
@@ -2360,6 +2361,20 @@ mod test {
             ovec!["-forward-unknown-to-host-compiler", "-std=c++14", "-c"],
             a.common_args
         );
+    }
+
+    #[test]
+    fn test_parse_long_std() {
+        for std in [&["--std", "c++17"][..], &["--std=c++17"][..]] {
+            let mut args = stringvec!["-c", "foo.cu", "-o", "foo.o"];
+            args.extend(std.iter().map(|s| s.to_string()));
+            let a = match parse_arguments_gcc(args) {
+                CompilerArguments::Ok(a) => a,
+                o => panic!("Got unexpected parse result: {:?}", o),
+            };
+            assert_eq!(Some("foo.cu"), a.input.to_str());
+            assert!(a.common_args.contains(&"--std".into()));
+        }
     }
 
     #[test]
