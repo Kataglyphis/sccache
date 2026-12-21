@@ -1581,6 +1581,8 @@ fn is_known_c_compiler<P: AsRef<Path>>(p: P) -> bool {
                 | "nvc"
                 | "nvc++"
                 | "nvcc"
+                | "emcc"
+                | "em++"
         )
     )
 }
@@ -2045,6 +2047,33 @@ impl AssemblerProbe {
     }
 }
 
+/// The compiler for a detected emcc or em++.
+///
+/// emcc's entry point is a script that is the same in every release, so its
+/// version has to name both the clang it drives (`__VERSION__` first, as
+/// `Clang::is_minversion` reads it) and Emscripten: the object depends on each.
+fn emscripten_clang(
+    kind: &str,
+    emscripten_version: Option<String>,
+    clang_version: Option<String>,
+) -> Clang {
+    let emscripten_version = emscripten_version
+        .filter(|v| !v.contains("__EMSCRIPTEN_"))
+        .map(|v| v.split_whitespace().collect::<String>());
+    Clang {
+        clangplusplus: kind == "em++",
+        is_appleclang: false,
+        is_emscripten: true,
+        version: Some(format!(
+            "{} emscripten-{}",
+            clang_version.as_deref().unwrap_or("unknown-clang"),
+            emscripten_version.as_deref().unwrap_or("unknown")
+        )),
+        // emcc always assembles with clang's integrated assembler.
+        assembler: None,
+    }
+}
+
 async fn detect_c_compiler<T, P>(
     creator: T,
     executable: P,
@@ -2066,11 +2095,24 @@ where
     // difference between clang and clang-cl.
     // NVHPC needs a custom version line since `__VERSION__` evaluates
     // to the EDG version.
+    // Emscripten's emcc and em++ define __clang__ too, so they come first;
+    // their version line is Emscripten's, and `__VERSION__` follows it.
     //
     // We prefix the information we need with `compiler_id` and `compiler_version`
     // so that we can support compilers that insert pre-amble code even in `-E` mode
     let test = b"
-#if defined(__NVCC__) && defined(__NVCOMPILER)
+#if defined(__EMSCRIPTEN__) && defined(__has_include)
+#if __has_include(<emscripten/version.h>)
+#include <emscripten/version.h>
+#endif
+#endif
+#if defined(__EMSCRIPTEN__) && defined(__cplusplus)
+compiler_id=em++
+compiler_version=__EMSCRIPTEN_major__.__EMSCRIPTEN_minor__.__EMSCRIPTEN_tiny__
+#elif defined(__EMSCRIPTEN__)
+compiler_id=emcc
+compiler_version=__EMSCRIPTEN_major__.__EMSCRIPTEN_minor__.__EMSCRIPTEN_tiny__
+#elif defined(__NVCC__) && defined(__NVCOMPILER)
 compiler_id=nvcc-nvhpc
 compiler_version=__CUDACC_VER_MAJOR__.__CUDACC_VER_MINOR__.__CUDACC_VER_BUILD__
 #elif defined(__NVCC__) && defined(_MSC_VER)
@@ -2163,9 +2205,24 @@ compiler_version=__VERSION__
                     Clang {
                         clangplusplus: kind.ends_with("++"),
                         is_appleclang: kind.starts_with("apple-"),
+                        is_emscripten: false,
                         version: version.clone(),
                         assembler: Some(assembler),
                     },
+                    executable,
+                    &pool,
+                )
+                .await
+                .map(|c| Box::new(c) as Box<dyn Compiler<T>>);
+            }
+            "emcc" | "em++" => {
+                debug!("Found {}", kind);
+                let clang_version = lines
+                    .next()
+                    .filter(|&line| line != "__VERSION__")
+                    .map(str::to_owned);
+                return CCompiler::new(
+                    emscripten_clang(kind, version, clang_version),
                     executable,
                     &pool,
                 )
@@ -2788,6 +2845,94 @@ mod test {
         // The client's value comes last, so it wins once the command applies them in order.
         let last_path = env.iter().rev().find(|(k, _)| k == "PATH").unwrap();
         assert_eq!(OsStr::new("/client/bin"), last_path.1);
+    }
+
+    #[test]
+    fn test_detect_compiler_kind_emcc() {
+        let f = TestFixture::new();
+        let emxx = f.mk_bin("em++").unwrap();
+        let creator = new_creator();
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle();
+        let client_env = vec![(OsString::from("EM_CACHE"), OsString::from("/emcache"))];
+        // em++ is a known C compiler, so there is no -vV probe, and emcc has no
+        // separate assembler, so the preprocessor run is the only command.
+        creator.lock().unwrap().next_command_inspects(|cmd| {
+            assert!(cmd.env_cleared, "the probe must not inherit the server's env");
+            assert!(
+                !cmd.env
+                    .iter()
+                    .any(|(k, _)| SERVER_ONLY_ENV_VARS.iter().any(|v| k == OsStr::new(v)))
+            );
+            assert!(cmd.env.contains(&(OsString::from("EM_CACHE"), OsString::from("/emcache"))));
+            Ok(MockChild::new(
+                exit_status(0),
+                "compiler_id=em++\ncompiler_version=4 . 0 . 23\ncompiler_version=\"Clang 22.0.0git\"\n",
+                "",
+            ))
+        });
+        let c = detect_compiler(
+            creator,
+            &emxx,
+            f.tempdir.path(),
+            &[],
+            &client_env,
+            pool,
+            None,
+        )
+        .wait()
+        .unwrap()
+        .0;
+        assert_eq!(CompilerKind::C(CCompilerKind::Clang), c.kind());
+        // ORT Web passes its settings as `-s NAME=VALUE`, which clang alone would read as a second input.
+        let args = ovec![
+            "-c",
+            "foo.cc",
+            "-o",
+            "foo.o",
+            "-s",
+            "WASM_LEGACY_EXCEPTIONS=0"
+        ];
+        assert!(matches!(
+            c.parse_arguments(&args, f.tempdir.path(), &[]),
+            CompilerArguments::Ok(_)
+        ));
+    }
+
+    #[test]
+    fn test_emscripten_clang_version_names_both() {
+        let clang = Some("\"Clang 22.0.0git (llvm 5243501)\"".to_owned());
+        let a = emscripten_clang("em++", Some("4 . 0 . 23".to_owned()), clang.clone());
+        assert!(a.clangplusplus && a.is_emscripten && a.assembler.is_none());
+        assert_eq!(
+            Some("\"Clang 22.0.0git (llvm 5243501)\" emscripten-4.0.23".to_owned()),
+            a.version
+        );
+        let b = emscripten_clang("em++", Some("4 . 0 . 24".to_owned()), clang);
+        assert_ne!(
+            a.version, b.version,
+            "a new Emscripten must not share cache entries"
+        );
+        let c = emscripten_clang(
+            "emcc",
+            Some("4 . 0 . 23".to_owned()),
+            Some("\"Clang 23\"".to_owned()),
+        );
+        assert!(!c.clangplusplus);
+        assert_ne!(
+            a.version, c.version,
+            "nor a new clang under the same Emscripten"
+        );
+        // A header that did not expand leaves the version unknown, never the macro names.
+        let d = emscripten_clang(
+            "emcc",
+            Some("__EMSCRIPTEN_major__.__EMSCRIPTEN_minor__.__EMSCRIPTEN_tiny__".to_owned()),
+            None,
+        );
+        assert_eq!(
+            Some("unknown-clang emscripten-unknown".to_owned()),
+            d.version
+        );
     }
 
     #[test]

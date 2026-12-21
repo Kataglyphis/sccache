@@ -43,6 +43,8 @@ pub struct Clang {
     pub clangplusplus: bool,
     /// true iff this is Apple's clang(++).
     pub is_appleclang: bool,
+    /// true iff this is Emscripten's emcc or em++, which take emcc's own flags.
+    pub is_emscripten: bool,
     /// String from __VERSION__ macro.
     pub version: Option<String>,
     /// The assembler used with -fno-integrated-as.
@@ -109,6 +111,15 @@ impl CCompilerImpl for Clang {
         cwd: &Path,
         _env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<ParsedArguments> {
+        if self.is_emscripten {
+            return gcc::parse_arguments(
+                arguments,
+                cwd,
+                (&gcc::ARGS[..], &ARGS[..], &EMCC_ARGS[..]),
+                self.clangplusplus,
+                self.kind(),
+            );
+        }
         gcc::parse_arguments(
             arguments,
             cwd,
@@ -187,10 +198,30 @@ impl CCompilerImpl for Clang {
             language_to_clang_arg,
         )
         .map(|(command, dist_command, cacheable)| {
+            // emcc is a script over a whole SDK, which a dist toolchain does not carry.
+            let dist_command = dist_command.filter(|_| !self.is_emscripten);
             (CCompileCommand::new(command), dist_command, cacheable)
         })
     }
 }
+
+// emcc's own flags, on top of clang's. `-s SETTING=VALUE` takes its value
+// separately as well as concatenated, and a setting can change the object.
+counted_array!(pub static EMCC_ARGS: [ArgInfo<gcc::ArgData>; _] = [
+    take_arg!("--cache", PathBuf, Separated, PassThroughPath),
+    take_arg!("--compiler-wrapper", OsString, Separated, PassThrough),
+    take_arg!("--em-config", PathBuf, Separated, ExtraHashFile),
+    take_arg!("--embed-file", OsString, Separated, PassThrough),
+    take_arg!("--exclude-file", OsString, Separated, PassThrough),
+    take_arg!("--extern-post-js", OsString, Separated, PassThrough),
+    take_arg!("--extern-pre-js", OsString, Separated, PassThrough),
+    take_arg!("--js-library", OsString, Separated, PassThrough),
+    take_arg!("--post-js", OsString, Separated, PassThrough),
+    take_arg!("--pre-js", OsString, Separated, PassThrough),
+    take_arg!("--preload-file", OsString, Separated, PassThrough),
+    take_arg!("--shell-file", OsString, Separated, PassThrough),
+    take_arg!("-s", OsString, CanBeSeparated, PassThrough),
+]);
 
 pub fn language_to_clang_arg(lang: Language) -> Option<&'static str> {
     lang.to_clang_arg()
@@ -361,6 +392,7 @@ mod test {
         Clang {
             clangplusplus: false,
             is_appleclang: false,
+            is_emscripten: false,
             version: None,
             assembler: None,
         }
@@ -382,6 +414,7 @@ mod test {
             Clang {
                 clangplusplus: false,
                 is_appleclang: false,
+                is_emscripten: false,
                 version: Some("\"Ubuntu Clang 14.0.0\"".to_string()),
                 assembler: None,
             }
@@ -391,6 +424,7 @@ mod test {
             !Clang {
                 clangplusplus: false,
                 is_appleclang: false,
+                is_emscripten: false,
                 version: Some("\"Ubuntu Clang 13.0.0\"".to_string()),
                 assembler: None,
             }
@@ -399,12 +433,14 @@ mod test {
         assert!(Clang {
             clangplusplus: false,
             is_appleclang: false,
+            is_emscripten: false,
             version: Some("\"FreeBSD Clang 14.0.5 (https://github.com/llvm/llvm-project.git llvmorg-14.0.5-0-gc12386ae247c)\"".to_string()),
             assembler: None,
         }.is_minversion(14));
         assert!(!Clang {
             clangplusplus: false,
             is_appleclang: false,
+            is_emscripten: false,
             version: Some("\"FreeBSD Clang 13.0.0 (git@github.com:llvm/llvm-project.git llvmorg-13.0.0-0-gd7b669b3a303)\"".to_string()),
             assembler: None,
         }.is_minversion(14));
@@ -412,6 +448,7 @@ mod test {
         assert!(!Clang {
             clangplusplus: false,
             is_appleclang: true,
+            is_emscripten: false,
             version: Some("\"FreeBSD Clang 14.0.5 (https://github.com/llvm/llvm-project.git llvmorg-14.0.5-0-gc12386ae247c)\"".to_string()),
             assembler: None,
         }.is_minversion(14)); // is_appleclang wins
@@ -780,6 +817,83 @@ mod test {
             ovec!["-Xclang", "-ivfsoverlay", "-Xclang", "/some/overlay.yaml"],
             a.preprocessor_args
         );
+    }
+
+    fn parse_emcc_arguments(arguments: &[&str]) -> CompilerArguments<ParsedArguments> {
+        let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+        Clang {
+            clangplusplus: true,
+            is_appleclang: false,
+            is_emscripten: true,
+            version: None,
+            assembler: None,
+        }
+        .parse_arguments(&arguments, &std::env::current_dir().unwrap(), &[])
+    }
+
+    #[test]
+    fn test_emcc_setting_takes_its_value() {
+        for setting in [
+            &["-s", "DISABLE_EXCEPTION_CATCHING=0"][..],
+            &["-sDISABLE_EXCEPTION_CATCHING=0"][..],
+        ] {
+            let mut args = vec!["-c", "foo.cc", "-o", "foo.o"];
+            args.extend_from_slice(setting);
+            let a = match parse_emcc_arguments(&args) {
+                CompilerArguments::Ok(a) => a,
+                o => panic!("Got unexpected parse result: {:?}", o),
+            };
+            assert_eq!(Some("foo.cc"), a.input.to_str());
+            // Both spellings reach emcc, and the key, as one argument.
+            assert_eq!(ovec!["-sDISABLE_EXCEPTION_CATCHING=0"], a.common_args);
+        }
+    }
+
+    #[test]
+    fn test_emcc_flags_keep_clang_meaning() {
+        // -std= and -shared start with -s, and stay what they are for clang.
+        let a = match parse_emcc_arguments(&["-c", "foo.cc", "-o", "foo.o", "-std=c++17"]) {
+            CompilerArguments::Ok(a) => a,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_eq!(ovec!["-std=c++17"], a.common_args);
+        assert_eq!(
+            CompilerArguments::NotCompilation,
+            parse_emcc_arguments(&["foo.o", "-o", "foo.wasm", "-shared"])
+        );
+    }
+
+    #[test]
+    fn test_emcc_config_file_is_hashed() {
+        let a = match parse_emcc_arguments(&[
+            "-c",
+            "foo.cc",
+            "-o",
+            "foo.o",
+            "--em-config",
+            "emscripten.cfg",
+        ]) {
+            CompilerArguments::Ok(a) => a,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_eq!(ovec!["--em-config", "emscripten.cfg"], a.common_args);
+        assert_eq!(
+            ovec![std::env::current_dir().unwrap().join("emscripten.cfg")],
+            a.extra_hash_files
+        );
+    }
+
+    #[test]
+    fn test_clang_has_no_emcc_settings() {
+        // For clang itself -s strips the output, so the setting is a second input.
+        assert!(matches!(
+            parses_or_err(&["-c", "foo.cc", "-o", "foo.o", "-s", "X=1"]),
+            CompilerArguments::CannotCache("multiple input files", _)
+        ));
+    }
+
+    fn parses_or_err(arguments: &[&str]) -> CompilerArguments<ParsedArguments> {
+        parse_arguments_(arguments.iter().map(|s| s.to_string()).collect())
     }
 
     #[test]

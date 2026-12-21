@@ -1608,6 +1608,9 @@ static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
         "WATCHOS_DEPLOYMENT_TARGET",
         "SDKROOT",
         "CCC_OVERRIDE_OPTIONS",
+        // emcc appends EMCC_CFLAGS to its command line, and EMCC_STRICT sets -sSTRICT.
+        "EMCC_CFLAGS",
+        "EMCC_STRICT",
         crate::dtlto::INPUTS_DIGEST_VAR,
     ]
     .iter()

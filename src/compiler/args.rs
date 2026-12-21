@@ -570,6 +570,31 @@ impl<T: ArgumentValue> SearchableArgInfo<T> for (&'static [ArgInfo<T>], &'static
     }
 }
 
+/// Allow to search over three arrays of ArgInfo, each complementing or
+/// overriding the ones before it.
+impl<T: ArgumentValue> SearchableArgInfo<T>
+    for (
+        &'static [ArgInfo<T>],
+        &'static [ArgInfo<T>],
+        &'static [ArgInfo<T>],
+    )
+{
+    fn search(&self, key: &str) -> Option<&ArgInfo<T>> {
+        [self.0.search(key), self.1.search(key), self.2.search(key)]
+            .into_iter()
+            .flatten()
+            .fold(None, |best, info| match best {
+                Some(best) if best.flag_str() > info.flag_str() => Some(best),
+                _ => Some(info),
+            })
+    }
+
+    #[cfg(debug_assertions)]
+    fn check(&self) -> bool {
+        self.0.check() && self.1.check() && self.2.check()
+    }
+}
+
 /// An `Iterator` for parsed arguments
 pub struct ArgsIter<I, T, S>
 where
