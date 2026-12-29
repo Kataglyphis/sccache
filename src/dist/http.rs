@@ -237,7 +237,8 @@ pub mod urls {
 
 #[cfg(feature = "dist-server")]
 mod server {
-    use crate::util::{new_reqwest_blocking_client, num_cpus};
+    use crate::util::{new_reqwest_blocking_builder, new_reqwest_blocking_client, num_cpus};
+    use bincode::Options;
     use byteorder::{BigEndian, ReadBytesExt};
     use flate2::read::ZlibDecoder as ZlibReadDecoder;
     use rand::{RngCore, rngs::OsRng};
@@ -268,6 +269,42 @@ mod server {
     const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
     const HEARTBEAT_ERROR_INTERVAL: Duration = Duration::from_secs(10);
     pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
+    // Toolchains and job inputs are streamed separately, so the bincode part of a request only
+    // holds things like a compile command or a heartbeat, and this is plenty.
+    const MAX_BINCODE_REQUEST_SIZE: u64 = 16 * 1024 * 1024;
+
+    // The encoding of `bincode::deserialize_from`, but bounded: without a limit, bincode
+    // allocates whatever a length prefix asks for before reading the data, so a few bytes from
+    // a client could abort the process.
+    fn bincode_deserialize_from<R, O>(reader: R) -> bincode::Result<O>
+    where
+        R: Read,
+        O: serde::de::DeserializeOwned,
+    {
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .with_limit(MAX_BINCODE_REQUEST_SIZE)
+            .deserialize_from(reader)
+    }
+
+    #[test]
+    fn test_bincode_deserialize_from_limit() {
+        let toolchain = Toolchain {
+            archive_id: crate::util::Digest::reader_sync(&b"toolchain"[..]).unwrap(),
+        };
+        let body = bincode::serialize(&toolchain).unwrap();
+        assert_eq!(
+            bincode_deserialize_from::<_, Toolchain>(&body[..]).unwrap(),
+            toolchain
+        );
+
+        let body = bincode::serialize(&(1u64 << 62)).unwrap();
+        match *bincode_deserialize_from::<_, Toolchain>(&body[..]).unwrap_err() {
+            bincode::ErrorKind::SizeLimit => (),
+            e => panic!("unexpected error: {}", e),
+        }
+    }
 
     pub fn bincode_req<T: serde::de::DeserializeOwned + 'static>(
         req: reqwest::blocking::RequestBuilder,
@@ -449,7 +486,7 @@ mod server {
         }
 
         if let Some(mut b) = request.data() {
-            bincode::deserialize_from::<_, O>(&mut b).map_err(From::from)
+            bincode_deserialize_from(&mut b).map_err(From::from)
         } else {
             Err(RouilleBincodeError::BodyAlreadyExtracted)
         }
@@ -674,6 +711,10 @@ mod server {
         }
 
         pub fn start(self) -> Result<Infallible> {
+            self.start_with_ready(|| Ok(()))
+        }
+
+        pub fn start_with_ready(self, on_ready: impl FnOnce() -> Result<()>) -> Result<Infallible> {
             let Self {
                 public_addr,
                 handler,
@@ -681,7 +722,10 @@ mod server {
                 check_server_auth,
             } = self;
             let requester = SchedulerRequester {
-                client: Mutex::new(new_reqwest_blocking_client()),
+                client: Mutex::new(
+                    new_reqwest_blocking_client()
+                        .context("failed to build scheduler HTTP client")?,
+                ),
             };
 
             macro_rules! check_server_auth_or_err {
@@ -723,16 +767,16 @@ mod server {
                 cert_digest: Vec<u8>,
                 cert_pem: Vec<u8>,
             ) -> Result<()> {
-                if let Some((saved_cert_digest, _)) = certs.get(&server_id) {
-                    if saved_cert_digest == &cert_digest {
-                        return Ok(());
-                    }
+                if let Some((saved_cert_digest, _)) = certs.get(&server_id)
+                    && saved_cert_digest == &cert_digest
+                {
+                    return Ok(());
                 }
                 info!(
                     "Adding new certificate for {} to scheduler",
                     server_id.addr()
                 );
-                let mut client_builder = reqwest::blocking::ClientBuilder::new();
+                let mut client_builder = new_reqwest_blocking_builder()?;
                 // Add all the certificates we know about
                 client_builder = client_builder.add_root_certificate(
                     reqwest::Certificate::from_pem(&cert_pem)
@@ -782,13 +826,13 @@ mod server {
                         trace!("Req {}: alloc_job: {:?}", req_id, toolchain);
 
                         let alloc_job_res: AllocJobResult = try_or_500_log!(req_id, handler.handle_alloc_job(&requester, toolchain));
-                        let certs = server_certificates.lock().unwrap();
+                        let certs = server_certificates.lock().expect("server certificates lock poisoned");
                         let res = AllocJobHttpResponse::from_alloc_job_result(alloc_job_res, &certs);
                         prepare_response(request, &res)
                     },
                     (GET) (/api/v1/scheduler/server_certificate/{server_id: ServerId}) => {
                         let certs = {
-                            let guard = server_certificates.lock().unwrap();
+                            let guard = server_certificates.lock().expect("server certificates lock poisoned");
                             guard.get(&server_id).map(|v|v.to_owned())
                         };
 
@@ -807,8 +851,8 @@ mod server {
 
                         let HeartbeatServerHttpRequest { num_cpus, jwt_key, server_nonce, cert_digest, cert_pem } = heartbeat_server;
                         try_or_500_log!(req_id, maybe_update_certs(
-                            &mut requester.client.lock().unwrap(),
-                            &mut server_certificates.lock().unwrap(),
+                            &mut requester.client.lock().expect("client lock poisoned"),
+                            &mut server_certificates.lock().expect("server certificates lock poisoned"),
                             server_id, cert_digest, cert_pem
                         ));
                         let job_authorizer = JWTJobAuthorizer::new(jwt_key);
@@ -846,6 +890,7 @@ mod server {
             // we would use, except that interface doesn't permit any sort of
             // error handling to be done.
             let server = server.pool_size(num_cpus() * 8);
+            on_ready().context("failed to report scheduler readiness")?;
             server.run();
 
             panic!("Rouille server terminated")
@@ -865,7 +910,7 @@ mod server {
             auth: String,
         ) -> Result<AssignJobResult> {
             let url = urls::server_assign_job(server_id, job_id);
-            let req = self.client.lock().unwrap().post(url);
+            let req = self.client.lock().expect("client lock poisoned").post(url);
             bincode_req(req.bearer_auth(auth).bincode(&tc)?)
                 .context("POST to scheduler assign_job failed")
         }
@@ -936,18 +981,20 @@ mod server {
             let job_authorizer = JWTJobAuthorizer::new(jwt_key);
             let heartbeat_url = urls::scheduler_heartbeat_server(&scheduler_url);
             let requester = ServerRequester {
-                client: new_reqwest_blocking_client(),
+                client: new_reqwest_blocking_client()
+                    .context("failed to build scheduler requester HTTP client")?,
                 scheduler_url,
                 scheduler_auth: scheduler_auth.clone(),
             };
+            let heartbeat_client =
+                new_reqwest_blocking_client().context("failed to build heartbeat HTTP client")?;
 
             // TODO: detect if this panics
             thread::spawn(move || {
-                let client = new_reqwest_blocking_client();
                 loop {
                     trace!(target: "sccache_heartbeat", "Performing heartbeat");
                     match bincode_req(
-                        client
+                        heartbeat_client
                             .post(heartbeat_url.clone())
                             .bearer_auth(scheduler_auth.clone())
                             .bincode(&heartbeat_req)
@@ -959,11 +1006,11 @@ mod server {
                             if is_new {
                                 info!("Server connected to scheduler");
                             }
-                            thread::sleep(HEARTBEAT_INTERVAL)
+                            thread::sleep(HEARTBEAT_INTERVAL);
                         }
                         Err(e) => {
                             error!(target: "sccache_heartbeat", "Failed to send heartbeat to server: {}", e);
-                            thread::sleep(HEARTBEAT_ERROR_INTERVAL)
+                            thread::sleep(HEARTBEAT_ERROR_INTERVAL);
                         }
                     }
                 }
@@ -1001,7 +1048,7 @@ mod server {
                             .context("failed to read run job input length")) as u64;
 
                         let mut bincode_reader = body.take(bincode_length);
-                        let runjob = try_or_500_log!(req_id, bincode::deserialize_from(&mut bincode_reader)
+                        let runjob = try_or_500_log!(req_id, bincode_deserialize_from(&mut bincode_reader)
                             .context("failed to deserialize run job request"));
                         trace!("Req {}: run_job({}): {:?}", req_id, job_id, runjob);
                         let RunJobHttpRequest { command, outputs } = runjob;
@@ -1083,6 +1130,7 @@ mod client {
     };
     use super::urls;
     use crate::errors::*;
+    use crate::util::new_reqwest_client_builder;
 
     const REQUEST_TIMEOUT_SECS: u64 = 1200;
     const CONNECT_TIMEOUT_SECS: u64 = 5;
@@ -1110,7 +1158,7 @@ mod client {
         ) -> Result<Self> {
             let timeout = Duration::new(REQUEST_TIMEOUT_SECS, 0);
             let connect_timeout = Duration::new(CONNECT_TIMEOUT_SECS, 0);
-            let client = reqwest::ClientBuilder::new()
+            let client = new_reqwest_client_builder()?
                 .timeout(timeout)
                 .connect_timeout(connect_timeout)
                 // Disable connection pool to avoid broken connection
@@ -1138,7 +1186,7 @@ mod client {
             cert_digest: Vec<u8>,
             cert_pem: Vec<u8>,
         ) -> Result<()> {
-            let mut client_async_builder = reqwest::ClientBuilder::new();
+            let mut client_async_builder = new_reqwest_client_builder()?;
             // Add all the certificates we know about
             client_async_builder = client_async_builder.add_root_certificate(
                 reqwest::Certificate::from_pem(&cert_pem)
@@ -1169,7 +1217,7 @@ mod client {
         async fn do_alloc_job(&self, tc: Toolchain) -> Result<AllocJobResult> {
             let scheduler_url = self.scheduler_url.clone();
             let url = urls::scheduler_alloc_job(&scheduler_url);
-            let mut req = self.client.lock().unwrap().post(url);
+            let mut req = self.client.lock().expect("client lock poisoned").post(url);
             req = req.bearer_auth(self.auth_token.clone()).bincode(&tc)?;
 
             let client = self.client.clone();
@@ -1186,7 +1234,11 @@ mod client {
                         job_alloc,
                         need_toolchain,
                     });
-                    if server_certs.lock().unwrap().contains_key(&cert_digest) {
+                    if server_certs
+                        .lock()
+                        .expect("server certs lock poisoned")
+                        .contains_key(&cert_digest)
+                    {
                         return alloc_job_res;
                     }
                     info!(
@@ -1194,7 +1246,7 @@ mod client {
                         server_id.addr()
                     );
                     let url = urls::scheduler_server_certificate(&scheduler_url, server_id);
-                    let req = client.lock().unwrap().get(url);
+                    let req = client.lock().expect("client lock poisoned").get(url);
                     let res: ServerCertificateHttpResponse = bincode_req_fut(req)
                         .await
                         .context("GET to scheduler server_certificate failed")?;
@@ -1210,8 +1262,8 @@ mod client {
                         .pool
                         .spawn_blocking(move || {
                             Self::update_certs(
-                                &mut client.lock().unwrap(),
-                                &mut server_certs.lock().unwrap(),
+                                &mut client.lock().expect("client lock poisoned"),
+                                &mut server_certs.lock().expect("server certs lock poisoned"),
                                 res.cert_digest,
                                 res.cert_pem,
                             )
@@ -1229,7 +1281,7 @@ mod client {
         async fn do_get_status(&self) -> Result<SchedulerStatusResult> {
             let scheduler_url = self.scheduler_url.clone();
             let url = urls::scheduler_status(&scheduler_url);
-            let req = self.client.lock().unwrap().get(url);
+            let req = self.client.lock().expect("client lock poisoned").get(url);
             bincode_req_fut(req).await
         }
 
@@ -1241,7 +1293,7 @@ mod client {
             match self.tc_cache.get_toolchain(&tc) {
                 Ok(Some(toolchain_file)) => {
                     let url = urls::server_submit_toolchain(job_alloc.server_id, job_alloc.job_id);
-                    let req = self.client.lock().unwrap().post(url);
+                    let req = self.client.lock().expect("client lock poisoned").post(url);
                     let toolchain_file = tokio::fs::File::from_std(toolchain_file.into());
                     let toolchain_file_stream = tokio_util::io::ReaderStream::new(toolchain_file);
                     let body = Body::wrap_stream(toolchain_file_stream);
@@ -1292,7 +1344,7 @@ mod client {
                     Ok((body, path_transformer))
                 })
                 .await??;
-            let mut req = self.client.lock().unwrap().post(url);
+            let mut req = self.client.lock().expect("client lock poisoned").post(url);
             req = req.bearer_auth(job_alloc.auth.clone()).bytes(body);
             bincode_req_fut(req)
                 .map_ok(|res| (res, path_transformer))

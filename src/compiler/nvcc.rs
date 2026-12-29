@@ -25,7 +25,9 @@ use crate::compiler::{
 use crate::mock_command::{
     CommandChild, CommandCreator, CommandCreatorSync, ExitStatusValue, RunCommand, exit_status,
 };
-use crate::util::{OsStrExt, resolve_compiler_avoiding_wrapper, run_input_output};
+use crate::util::{
+    OsStrExt, exit_status_from_code, resolve_compiler_avoiding_wrapper, run_input_output,
+};
 use crate::{counted_array, dist, protocol, server};
 use async_trait::async_trait;
 use fs::File;
@@ -38,8 +40,6 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::future::{Future, IntoFuture};
 use std::io::{self, BufRead, Read, Write};
-#[cfg(unix)]
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process;
 use which::which_in;
@@ -200,11 +200,11 @@ impl CCompilerImpl for Nvcc {
         let resolved_executable = resolve_compiler_avoiding_wrapper(executable, &env_vars);
 
         let initialize_cmd_and_args = || {
-            let mut command = creator.clone().new_command_sync(&resolved_executable);
+            let mut command = creator
+                .clone()
+                .new_command_with_env(&resolved_executable, env_vars.iter().cloned());
             command
                 .current_dir(cwd)
-                .env_clear()
-                .envs(env_vars.clone())
                 .args(&parsed_args.preprocessor_args)
                 .args(&parsed_args.common_args)
                 .arg("-x")
@@ -232,14 +232,11 @@ impl CCompilerImpl for Nvcc {
                     .collect::<Vec<_>>(),
             );
             if log_enabled!(Trace) {
-                let output_file_name = &parsed_args
+                let output_file_name = parsed_args
                     .outputs
                     .get("obj")
-                    .context("Missing object file output")
-                    .unwrap()
-                    .path
-                    .file_name()
-                    .unwrap();
+                    .and_then(|o| o.path.file_name())
+                    .unwrap_or_default();
 
                 trace!(
                     "[{}]: dependencies command: {:?}",
@@ -263,14 +260,11 @@ impl CCompilerImpl for Nvcc {
                 NvccHostCompiler::Gcc => "-Xcompiler=-P",
             });
             if log_enabled!(Trace) {
-                let output_file_name = &parsed_args
+                let output_file_name = parsed_args
                     .outputs
                     .get("obj")
-                    .context("Missing object file output")
-                    .unwrap()
-                    .path
-                    .file_name()
-                    .unwrap();
+                    .and_then(|o| o.path.file_name())
+                    .unwrap_or_default();
 
                 trace!(
                     "[{}]: preprocessor command: {:?}",
@@ -403,8 +397,8 @@ pub fn generate_compile_commands(
     let temp_dir = tempfile::Builder::new()
         .prefix("sccache_nvcc")
         .tempdir()
-        .unwrap()
-        .into_path();
+        .context("failed to create a temporary directory")?
+        .keep();
 
     let mut arguments = vec![];
 
@@ -415,8 +409,7 @@ pub fn generate_compile_commands(
     let output = &parsed_args
         .outputs
         .get("obj")
-        .context("Missing object file output")
-        .unwrap()
+        .context("Missing object file output")?
         .path;
 
     arguments.extend(vec![
@@ -461,7 +454,10 @@ pub fn generate_compile_commands(
         (if parsed_args.input.is_absolute() {
             parsed_args.input.clone()
         } else {
-            cwd.join(&parsed_args.input).canonicalize().unwrap()
+            let input = cwd.join(&parsed_args.input);
+            input
+                .canonicalize()
+                .with_context(|| format!("failed to canonicalize {}", input.display()))?
         })
         .into(),
     );
@@ -477,7 +473,7 @@ pub fn generate_compile_commands(
         cwd: cwd.to_owned(),
         host_compiler: host_compiler.clone(),
         // Only here so we can include it in logs
-        output_file_name: output.file_name().unwrap().to_owned(),
+        output_file_name: output.file_name().unwrap_or_default().to_owned(),
     };
 
     Ok((
@@ -792,7 +788,18 @@ where
                     }
                     false
                 });
-                (env_vars.clone(), Cacheable::Yes, group)
+                // PTX verification passes have no output to cache.
+                let cacheable = if args.iter().any(|arg| {
+                    arg == "-o"
+                        || arg == "--output-file"
+                        || arg.starts_with("-o=")
+                        || arg.starts_with("--output-file=")
+                }) {
+                    Cacheable::Yes
+                } else {
+                    Cacheable::No
+                };
+                (env_vars.clone(), cacheable, group)
             }
             // cudafe++ _must be_ cached, because the `.module_id` file is unique to each invocation (new in CTK 12.8)
             Some("cudafe++") => {
@@ -965,20 +972,20 @@ where
     // Resolve compiler avoiding ccache wrappers to prevent double-caching.
     let resolved_executable = resolve_compiler_avoiding_wrapper(executable, env_vars);
 
-    let mut nvcc_dryrun_cmd = creator.clone().new_command_sync(&resolved_executable);
+    let mut nvcc_dryrun_cmd = creator
+        .clone()
+        .new_command_with_env(&resolved_executable, env_vars.iter().cloned());
 
     nvcc_dryrun_cmd
         .args(&[arguments, &["--dryrun".into(), "--keep".into()][..]].concat())
-        .env_clear()
-        .current_dir(cwd)
-        .envs(env_vars.clone());
+        .current_dir(cwd);
 
     let nvcc_dryrun_output = run_input_output(nvcc_dryrun_cmd, None).await?;
 
     let mut ext_counts = HashMap::<String, i32>::new();
     let mut old_to_new = HashMap::<String, String>::new();
-    let is_valid_line_re = Regex::new(r"^#\$ (.*)$").unwrap();
-    let is_envvar_line_re = Regex::new(r"^([_A-Z]+)=(.*)$").unwrap();
+    let is_valid_line_re = Regex::new(r"^#\$ (.*)$").expect("valid regex");
+    let is_envvar_line_re = Regex::new(r"^([_A-Z]+)=(.*)$").expect("valid regex");
 
     let mut dryrun_env_vars = Vec::<(OsString, OsString)>::new();
     let mut dryrun_env_vars_re_map = HashMap::<String, regex::Regex>::new();
@@ -1007,6 +1014,7 @@ where
             cwd,
             &line,
             host_compiler,
+            env_vars,
         )?;
 
         let (exe, mut args) = match maybe_exe_and_args {
@@ -1060,6 +1068,7 @@ fn fold_env_vars_or_split_into_exe_and_args(
     cwd: &Path,
     line: &str,
     host_compiler: &NvccHostCompiler,
+    inherited_env_vars: &[(OsString, OsString)],
 ) -> Result<Option<(PathBuf, Vec<String>)>> {
     fn envvar_in_shell_format(var: &str) -> String {
         if cfg!(target_os = "windows") {
@@ -1077,7 +1086,7 @@ fn fold_env_vars_or_split_into_exe_and_args(
                 regex::escape(&envvar_in_shell_format(var)) + r"[^\w]"
             }),
         )
-        .unwrap()
+        .expect("an escaped literal is a valid regex")
     }
 
     // Intercept the environment variable lines and add them to the env_vars list
@@ -1132,13 +1141,20 @@ fn fold_env_vars_or_split_into_exe_and_args(
         None => return Err(anyhow!("Could not split shell line")),
     };
 
+    // Some NVCC distributions omit the inherited PATH from their dry-run output.
     let env_path = env_vars
         .iter()
-        .find(|(k, _)| k == "PATH")
-        .map(|(_, p)| p.to_owned())
-        .unwrap();
+        .chain(inherited_env_vars)
+        .find(|(k, _)| {
+            if cfg!(windows) {
+                k.eq_ignore_ascii_case("PATH")
+            } else {
+                k == "PATH"
+            }
+        })
+        .map(|(_, p)| p);
 
-    let exe = which_in(exe, env_path.into(), cwd)?;
+    let exe = which_in(exe, env_path, cwd)?;
 
     Ok(Some((exe.clone(), args.to_vec())))
 }
@@ -1264,12 +1280,9 @@ where
                 "[{}]: run_commands_sequential cwd={:?}, cmd=\"{}\"",
                 output_file_name.to_string_lossy(),
                 cwd,
-                [
-                    vec![exe.clone().into_os_string().into_string().unwrap()],
-                    args.clone()
-                ]
-                .concat()
-                .join(" ")
+                [vec![exe.to_string_lossy().into_owned()], args.clone()]
+                    .concat()
+                    .join(" ")
             );
         }
 
@@ -1278,12 +1291,11 @@ where
 
         let out = match cacheable {
             Cacheable::No => {
-                let mut cmd = creator.clone().new_command_sync(&resolved_exe);
+                let mut cmd = creator
+                    .clone()
+                    .new_command_with_env(&resolved_exe, env_vars.iter().cloned());
 
-                cmd.args(args)
-                    .current_dir(cwd)
-                    .env_clear()
-                    .envs(env_vars.clone());
+                cmd.args(args).current_dir(cwd);
 
                 run_input_output(cmd, None)
                     .await
@@ -1345,10 +1357,13 @@ where
 
 fn aggregate_output(lhs: process::Output, rhs: process::Output) -> process::Output {
     process::Output {
-        status: exit_status(
-            std::cmp::max(status_to_code(lhs.status), status_to_code(rhs.status))
-                as ExitStatusValue,
-        ),
+        // The first failure is kept as it is, so a signal stays a signal and an exit code stays
+        // an exit code.
+        status: if lhs.status.success() {
+            rhs.status
+        } else {
+            lhs.status
+        },
         stdout: [lhs.stdout, rhs.stdout].concat(),
         stderr: [lhs.stderr, rhs.stderr].concat(),
     }
@@ -1358,7 +1373,7 @@ fn error_to_output(err: Error) -> process::Output {
     match err.downcast::<ProcessError>() {
         Ok(ProcessError(out)) => out,
         Err(err) => process::Output {
-            status: exit_status(1 as ExitStatusValue),
+            status: exit_status_from_code(1),
             stdout: vec![],
             stderr: err.to_string().into_bytes(),
         },
@@ -1373,7 +1388,7 @@ fn compile_result_to_output(exe: &Path, res: protocol::CompileFinished) -> proce
             stderr: [
                 format!(
                     "{} terminated (signal: {})",
-                    exe.file_stem().unwrap().to_string_lossy(),
+                    exe.file_stem().unwrap_or_default().to_string_lossy(),
                     signal
                 )
                 .as_bytes(),
@@ -1383,27 +1398,9 @@ fn compile_result_to_output(exe: &Path, res: protocol::CompileFinished) -> proce
         };
     }
     process::Output {
-        status: exit_status(res.retcode.unwrap_or(0) as ExitStatusValue),
+        status: exit_status_from_code(res.retcode.unwrap_or(0)),
         stdout: res.stdout,
         stderr: res.stderr,
-    }
-}
-
-#[cfg(unix)]
-fn status_to_code(res: process::ExitStatus) -> ExitStatusValue {
-    if res.success() {
-        0 as ExitStatusValue
-    } else {
-        res.signal().or(res.code()).unwrap_or(1) as ExitStatusValue
-    }
-}
-
-#[cfg(windows)]
-fn status_to_code(res: process::ExitStatus) -> ExitStatusValue {
-    if res.success() {
-        0 as ExitStatusValue
-    } else {
-        res.code().unwrap_or(1) as ExitStatusValue
     }
 }
 
@@ -1452,6 +1449,7 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("--time=", OsString, Concatenated, TooHard),
     take_arg!("--x", OsString, CanBeSeparated(b'='), Language),
 
+    flag!("-G", PassThroughFlag),
     take_arg!("-Werror", OsString, CanBeSeparated(b'='), PreprocessorArgument),
     take_arg!("-Xarchive", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("-Xcompiler", OsString, CanBeSeparated(b'='), PreprocessorArgument),
@@ -1501,6 +1499,8 @@ mod test {
     use std::collections::HashMap;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
     use std::path::PathBuf;
 
     fn parse_arguments_gcc(arguments: Vec<String>) -> CompilerArguments<ParsedArguments> {
@@ -1568,6 +1568,94 @@ mod test {
             permissions.set_mode(0o755);
             fs::set_permissions(&path, permissions).unwrap();
         }
+    }
+
+    #[test_case::test_case("PATH"; "uppercase")]
+    #[cfg_attr(windows, test_case::test_case("Path"; "mixed_case"))]
+    fn test_select_nvcc_subcommands_path(path_name: &str) {
+        let inherited_dir = tempfile::tempdir().unwrap();
+        let dryrun_dir = tempfile::tempdir().unwrap();
+        for dir in [inherited_dir.path(), dryrun_dir.path()] {
+            fake_executable(dir, "host-compiler");
+        }
+        let executable_name = format!("host-compiler{}", std::env::consts::EXE_SUFFIX);
+        let inherited_executable = inherited_dir.path().join(&executable_name);
+        let inherited_env = vec![(
+            path_name.into(),
+            inherited_dir.path().as_os_str().to_owned(),
+        )];
+
+        for (dryrun, mut env_vars, expected_executable) in [
+            (
+                "#$ host-compiler -c kernel.cu\n".to_owned(),
+                inherited_env.clone(),
+                inherited_executable.clone(),
+            ),
+            (
+                format!(
+                    "#$ PATH={}\n#$ host-compiler -c kernel.cu\n",
+                    dryrun_dir.path().display()
+                ),
+                inherited_env,
+                dryrun_dir.path().join(&executable_name),
+            ),
+            (
+                format!("#$ \"{}\" -c kernel.cu\n", inherited_executable.display()),
+                vec![],
+                inherited_executable,
+            ),
+        ] {
+            let creator = new_creator();
+            next_command(
+                &creator,
+                Ok(MockChild::new(
+                    exit_status(0),
+                    dryrun.as_bytes(),
+                    dryrun.as_bytes(),
+                )),
+            );
+            let commands = select_nvcc_subcommands(
+                &creator,
+                &inherited_dir.path().join("nvcc"),
+                inherited_dir.path(),
+                &mut env_vars,
+                false,
+                &[],
+                |_| true,
+                &NvccHostCompiler::Gcc,
+                OsStr::new("kernel.o"),
+            )
+            .wait()
+            .unwrap();
+            assert_eq!(commands.len(), 1);
+            assert_eq!(
+                fs::canonicalize(&commands[0].1).unwrap(),
+                fs::canonicalize(expected_executable).unwrap()
+            );
+            assert_eq!(commands[0].2, ["-c", "kernel.cu"]);
+        }
+    }
+
+    #[test]
+    fn test_select_nvcc_subcommands_without_path_returns_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let creator = new_creator();
+        let dryrun = b"#$ host-compiler -c kernel.cu\n";
+        next_command(&creator, Ok(MockChild::new(exit_status(0), dryrun, dryrun)));
+        let error = select_nvcc_subcommands(
+            &creator,
+            &dir.path().join("nvcc"),
+            dir.path(),
+            &mut vec![],
+            false,
+            &[],
+            |_| true,
+            &NvccHostCompiler::Gcc,
+            OsStr::new("kernel.o"),
+        )
+        .wait()
+        .unwrap_err();
+        assert!(error.downcast_ref::<which::Error>().is_some());
     }
 
     #[test]
@@ -1664,6 +1752,21 @@ mod test {
 
     #[test]
     fn test_group_nvcc_subcommands_with_simt_only_cicc_input() {
+        check_group_nvcc_subcommands_with_ptx_verification("-o \"kernel.cubin\"");
+    }
+
+    #[test]
+    fn test_group_nvcc_subcommands_with_ptxas_output_flags() {
+        for output in [
+            "--output-file \"kernel.cubin\"",
+            "-o=kernel.cubin",
+            "--output-file=kernel.cubin",
+        ] {
+            check_group_nvcc_subcommands_with_ptx_verification(output);
+        }
+    }
+
+    fn check_group_nvcc_subcommands_with_ptx_verification(output: &str) {
         let bin_dir = tempfile::tempdir().unwrap();
 
         #[cfg(windows)]
@@ -1683,7 +1786,10 @@ mod test {
 #$ cudafe++ --gen_c_file_name "kernel.cudafe1.cpp" --stub_file_name "kernel.cudafe1.stub.c" --module_id_file_name "kernel.module_id" --simt-only "kernel.cpp4.ii"
 #$ cl -D__CUDA_ARCH__=800 -D__CUDACC__ -E -x c++ "kernel.cu" > "kernel.cpp1.ii"
 #$ cicc --device-c -arch compute_80 --module_id_file_name "kernel.module_id" --gen_c_file_name "kernel.cudafe1.c" --stub_file_name "kernel.cudafe1.stub.c" --gen_device_file_name "kernel.cudafe1.gpu" "kernel.cpp1.ii" --simt-only -o "kernel.ptx"
-#$ ptxas -arch=sm_80 --compile-only "kernel.ptx" -o "kernel.cubin"
+#$ ptxas -arch=sm_80 --compile-only "kernel.ptx" {output}
+#$ cl -D__CUDA_ARCH__=1200 -D__CUDACC__ -E -x c++ "kernel.cu" > "kernel.compute_120.cpp1.ii"
+#$ cicc --device-c -arch compute_120 "kernel.compute_120.cpp1.ii" -o "kernel.compute_120.ptx"
+#$ ptxas -arch=compute_120 -m64 "kernel.compute_120.ptx"
 #$ fatbinary --create="kernel.fatbin" "--image3=kind=elf,sm=80,file=kernel.cubin" --embedded-fatbin="kernel.fatbin.c" --device-c
 #$ cl -D__CUDA_ARCH__=800 -D__CUDACC__ -c -x c++ "kernel.cudafe1.cpp" -Fo"kernel.o"
 "#
@@ -1695,7 +1801,10 @@ mod test {
 #$ cudafe++ --gen_c_file_name "kernel.cudafe1.cpp" --stub_file_name "kernel.cudafe1.stub.c" --module_id_file_name "kernel.module_id" --simt-only "kernel.cpp4.ii"
 #$ gcc -D__CUDA_ARCH__=800 -D__CUDACC__ -E -x c++ "kernel.cu" -o "kernel.cpp1.ii"
 #$ cicc --device-c -arch compute_80 --module_id_file_name "kernel.module_id" --gen_c_file_name "kernel.cudafe1.c" --stub_file_name "kernel.cudafe1.stub.c" --gen_device_file_name "kernel.cudafe1.gpu" "kernel.cpp1.ii" --simt-only -o "kernel.ptx"
-#$ ptxas -arch=sm_80 --compile-only "kernel.ptx" -o "kernel.cubin"
+#$ ptxas -arch=sm_80 --compile-only "kernel.ptx" {output}
+#$ gcc -D__CUDA_ARCH__=1200 -D__CUDACC__ -E -x c++ "kernel.cu" -o "kernel.compute_120.cpp1.ii"
+#$ cicc --device-c -arch compute_120 "kernel.compute_120.cpp1.ii" -o "kernel.compute_120.ptx"
+#$ ptxas -arch=compute_120 -m64 "kernel.compute_120.ptx"
 #$ fatbinary --create="kernel.fatbin" "--image3=kind=elf,sm=80,file=kernel.cubin" --embedded-fatbin="kernel.fatbin.c" --device-c
 #$ gcc -D__CUDA_ARCH__=800 -D__CUDACC__ -c -x c++ "kernel.cudafe1.cpp" -o "kernel.o"
 "#
@@ -1739,7 +1848,7 @@ mod test {
             .find(|group| {
                 group
                     .iter()
-                    .any(|cmd| cmd.exe.file_stem().and_then(|stem| stem.to_str()) == Some("cicc"))
+                    .any(|cmd| cmd.args.iter().any(|arg| arg == "kernel.ptx"))
             })
             .expect("missing device compile group");
 
@@ -1763,6 +1872,17 @@ mod test {
             .find(|cmd| cmd.exe.file_stem().and_then(|stem| stem.to_str()) == Some("ptxas"))
             .unwrap();
         assert!(ptxas.args.iter().any(cicc::is_ptxas_input));
+        assert_eq!(Cacheable::Yes, ptxas.cacheable);
+
+        let virtual_ptxas = groups
+            .iter()
+            .flatten()
+            .find(|cmd| {
+                cmd.exe.file_stem().and_then(|stem| stem.to_str()) == Some("ptxas")
+                    && cmd.args.iter().any(|arg| arg == "kernel.compute_120.ptx")
+            })
+            .expect("missing virtual-only ptxas command");
+        assert_eq!(Cacheable::No, virtual_ptxas.cacheable);
     }
 
     #[test]
@@ -2078,6 +2198,19 @@ mod test {
     }
 
     #[test]
+    fn test_parse_device_debug_flag_before_md() {
+        let a = parses!(
+            "-G", "-MD", "-MT", "foo.o", "-MF", "foo.o.d", "-x", "cu", "-c", "foo.c", "-o", "foo.o"
+        );
+        assert_eq!(Some("foo.c"), a.input.to_str());
+        assert_eq!(
+            ovec!["-MD", "-MF", "foo.o.d", "-MT", "foo.o"],
+            a.dependency_args
+        );
+        assert_eq!(ovec!["-G", "-c"], a.common_args);
+    }
+
+    #[test]
     fn test_parse_generate_code_flags() {
         let a = parses!(
             "-x",
@@ -2329,5 +2462,98 @@ mod test {
                 parse_arguments_nvc(stringvec![format!("{arg_with_separator}flamegraph.json")])
             );
         }
+    }
+
+    fn compile_finished(retcode: Option<i32>, signal: Option<i32>) -> protocol::CompileFinished {
+        protocol::CompileFinished {
+            retcode,
+            signal,
+            stdout: b"out".to_vec(),
+            stderr: b"err".to_vec(),
+            ..Default::default()
+        }
+    }
+
+    fn output_with(status: process::ExitStatus, text: &str) -> process::Output {
+        process::Output {
+            status,
+            stdout: text.into(),
+            stderr: text.into(),
+        }
+    }
+
+    #[test]
+    fn test_compile_result_to_output_exit_codes() {
+        let ok = compile_result_to_output(Path::new("ptxas"), compile_finished(Some(0), None));
+        assert!(ok.status.success());
+
+        let failed = compile_result_to_output(Path::new("ptxas"), compile_finished(Some(1), None));
+        assert_eq!(failed.status.code(), Some(1));
+        assert_eq!(failed.stdout, b"out");
+        assert_eq!(failed.stderr, b"err");
+    }
+
+    // The server answers a subcommand that failed inside sccache (e.g. `Missing "cubin" file
+    // output`) with -2, which used to reach the user as "Compiler killed by signal 126".
+    #[cfg(unix)]
+    #[test]
+    fn test_compile_result_to_output_fatal_error_is_not_a_signal() {
+        let output = compile_result_to_output(Path::new("ptxas"), compile_finished(Some(-2), None));
+        assert!(!output.status.success());
+        assert_eq!(output.status.signal(), None);
+        assert_eq!(output.status.code(), Some(254));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_compile_result_to_output_signal() {
+        let output =
+            compile_result_to_output(Path::new("/usr/bin/ptxas"), compile_finished(None, Some(9)));
+        assert_eq!(output.status.signal(), Some(9));
+        assert_eq!(output.status.code(), None);
+        assert!(output.stderr.starts_with(b"ptxas terminated (signal: 9)"));
+    }
+
+    #[test]
+    fn test_error_to_output_exit_code() {
+        let output = error_to_output(anyhow!("no such compiler"));
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stderr, b"no such compiler");
+        #[cfg(unix)]
+        assert_eq!(output.status.signal(), None);
+    }
+
+    #[test]
+    fn test_aggregate_output_keeps_first_failure() {
+        let ok = exit_status_from_code(0);
+
+        let all_ok = aggregate_output(output_with(ok, "a"), output_with(ok, "b"));
+        assert!(all_ok.status.success());
+        assert_eq!(all_ok.stdout, b"ab");
+        assert_eq!(all_ok.stderr, b"ab");
+
+        let failed = aggregate_output(
+            output_with(ok, "a"),
+            output_with(exit_status_from_code(2), "b"),
+        );
+        assert_eq!(failed.status.code(), Some(2));
+
+        let first = aggregate_output(
+            output_with(exit_status_from_code(3), "a"),
+            output_with(exit_status_from_code(5), "b"),
+        );
+        assert_eq!(first.status.code(), Some(3));
+        assert_eq!(first.stdout, b"ab");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_aggregate_output_keeps_signal() {
+        let killed = aggregate_output(
+            output_with(exit_status_from_code(0), "a"),
+            output_with(exit_status(9), "b"),
+        );
+        assert_eq!(killed.status.signal(), Some(9));
+        assert_eq!(killed.status.code(), None);
     }
 }

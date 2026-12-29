@@ -18,8 +18,9 @@ use std::fmt;
 use std::io::{Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
-use zip::write::FileOptions;
-use zip::{CompressionMethod, ZipArchive, ZipWriter};
+use zip::read::{ArchiveOffset, Config as ZipReadConfig};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, System, ZipArchive, ZipWriter};
 
 /// Cache object sourced by a file.
 #[derive(Clone)]
@@ -93,7 +94,12 @@ impl CacheRead {
     where
         R: ReadSeek + 'static,
     {
-        let z = ZipArchive::new(Box::new(reader) as Box<dyn ReadSeek>)
+        // Cache entries are standalone ZIP archives written by CacheWrite, so the
+        // archive always starts at byte 0. Avoid zip's generic embedded-archive scan.
+        let config = ZipReadConfig {
+            archive_offset: ArchiveOffset::Known(0),
+        };
+        let z = ZipArchive::with_config(config, Box::new(reader) as Box<dyn ReadSeek>)
             .context("Failed to parse cache entry")?;
         Ok(CacheRead { zip: z })
     }
@@ -102,7 +108,7 @@ impl CacheRead {
     /// If the file has stored permissions, return them.
     pub fn get_object<T>(&mut self, name: &str, to: &mut T) -> Result<Option<u32>>
     where
-        T: Write,
+        T: Write + ?Sized,
     {
         let file = self.zip.by_name(name).or(Err(DecompressionFailure))?;
         if file.compression() != CompressionMethod::Stored {
@@ -144,62 +150,73 @@ impl CacheRead {
                 optional,
             } in objects
             {
-                if is_path_null(&path) {
-                    // For unix, this is just a fast path to discard such outputs,
-                    // so it is not an issue if `is_path_null` has false-negatives.
-                    // But for Windows, since `NUL` looks like a relative path, the
-                    // temporary file creation logic would happily succeed, creating
-                    // a temp file in the CWD, but then the subsequent `persist`
-                    // would fail with `ERROR_ALREADY_EXISTS`, since `NUL` always
-                    // exists and cannot be `replaced`, so we really need to
-                    // short-circuit more of such cases on Windows.
-                    debug!("Skipping output to {}", path.display());
-                    continue;
-                }
-                let dir = match path.parent() {
-                    Some(d) => d,
-                    None => bail!("Output file without a parent directory!"),
-                };
-                // Write the cache entry to a tempfile and then atomically
-                // move it to its final location so that other rustc invocations
-                // happening in parallel don't see a partially-written file.
-                match (NamedTempFile::new_in(dir), optional) {
-                    (Ok(mut tmp), _) => {
-                        match (self.get_object(&key, &mut tmp), optional) {
-                            (Ok(mode), _) => {
-                                tmp.persist(&path)?;
-                                if let Some(mode) = mode {
-                                    set_file_mode(path.as_path(), mode)?;
-                                }
-                            }
-                            (Err(e), false) => return Err(e),
-                            // skip if no object found and it's optional
-                            (Err(_), true) => continue,
-                        }
-                    }
-                    (Err(e), false) => {
-                        // Fall back to writing directly to the final location
-                        warn!("Failed to create temp file on the same file system: {e}");
-                        let mut f = std::fs::File::create(&path)?;
-                        // `optional` is false in this branch, so do not ignore errors
-                        let mode = self.get_object(&key, &mut f)?;
-                        if let Some(mode) = mode
-                            && let Err(e) = set_file_mode(path.as_path(), mode)
-                        {
-                            // Here we ignore errors from setting file mode because
-                            // if we could not create a temp file in the same directory,
-                            // we probably can't set the mode either (e.g. /dev/stuff)
-                            warn!("Failed to reset file mode: {e}");
-                        }
-                    }
-                    // skip if no object found and it's optional
-                    (Err(_), true) => continue,
-                }
+                write_output(&path, optional, |to| self.get_object(&key, to))?;
             }
             Ok(())
         })
         .await?
     }
+}
+
+/// Write an output file with the contents `fill` produces, which returns the
+/// file mode to set, if any. If `optional`, a failure of `fill` leaves the file
+/// alone instead of failing.
+pub fn write_output<F>(path: &Path, optional: bool, mut fill: F) -> Result<()>
+where
+    F: FnMut(&mut dyn Write) -> Result<Option<u32>>,
+{
+    if is_path_null(path) {
+        // For unix, this is just a fast path to discard such outputs,
+        // so it is not an issue if `is_path_null` has false-negatives.
+        // But for Windows, since `NUL` looks like a relative path, the
+        // temporary file creation logic would happily succeed, creating
+        // a temp file in the CWD, but then the subsequent `persist`
+        // would fail with `ERROR_ALREADY_EXISTS`, since `NUL` always
+        // exists and cannot be `replaced`, so we really need to
+        // short-circuit more of such cases on Windows.
+        debug!("Skipping output to {}", path.display());
+        return Ok(());
+    }
+    let dir = match path.parent() {
+        Some(d) => d,
+        None => bail!("Output file without a parent directory!"),
+    };
+    // Write the cache entry to a tempfile and then atomically
+    // move it to its final location so that other rustc invocations
+    // happening in parallel don't see a partially-written file.
+    match (NamedTempFile::new_in(dir), optional) {
+        (Ok(mut tmp), _) => {
+            match (fill(&mut tmp), optional) {
+                (Ok(mode), _) => {
+                    tmp.persist(path)?;
+                    if let Some(mode) = mode {
+                        set_file_mode(path, mode)?;
+                    }
+                }
+                (Err(e), false) => return Err(e),
+                // skip if no object found and it's optional
+                (Err(_), true) => {}
+            }
+        }
+        (Err(e), false) => {
+            // Fall back to writing directly to the final location
+            warn!("Failed to create temp file on the same file system: {e}");
+            let mut f = std::fs::File::create(path)?;
+            // `optional` is false in this branch, so do not ignore errors
+            let mode = fill(&mut f)?;
+            if let Some(mode) = mode
+                && let Err(e) = set_file_mode(path, mode)
+            {
+                // Here we ignore errors from setting file mode because
+                // if we could not create a temp file in the same directory,
+                // we probably can't set the mode either (e.g. /dev/stuff)
+                warn!("Failed to reset file mode: {e}");
+            }
+        }
+        // skip if no object found and it's optional
+        (Err(_), true) => {}
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -271,7 +288,11 @@ impl CacheWrite {
     {
         // We're going to declare the compression method as "stored",
         // but we're actually going to store zstd-compressed blobs.
-        let opts = FileOptions::default().compression_method(CompressionMethod::Stored);
+        // zip 0.6 wrote entries with Unix creator metadata on every platform.
+        // Preserve that cache format explicitly with zip 9.
+        let opts = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Stored)
+            .system(System::Unix);
         let opts = if let Some(mode) = mode {
             opts.unix_permissions(mode)
         } else {
@@ -307,7 +328,7 @@ impl CacheWrite {
 
     /// Finish writing data to the cache entry writer, and return the data.
     pub fn finish(self) -> Result<Vec<u8>> {
-        let CacheWrite { mut zip } = self;
+        let CacheWrite { zip } = self;
         let cur = zip.finish().context("Failed to finish cache entry zip")?;
         Ok(cur.into_inner())
     }
@@ -322,6 +343,67 @@ impl Default for CacheWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_entry_roundtrip_preserves_zip_format() {
+        let payload = b"cache payload";
+        let mut source = Cursor::new(payload);
+        let mut cache_write = CacheWrite::new();
+        cache_write
+            .put_object("object", &mut source, Some(0o755))
+            .unwrap();
+        let cache_bytes = cache_write.finish().unwrap();
+        assert_eq!(&cache_bytes[..4], b"PK\x03\x04");
+
+        let mut cache_read = CacheRead::from(Cursor::new(cache_bytes)).unwrap();
+        let mut output = Vec::new();
+        let mode = cache_read
+            .get_object("object", &mut output)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mode & 0o777, 0o755);
+        assert_eq!(output, payload);
+    }
+
+    #[test]
+    fn test_write_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let fill = |to: &mut dyn Write| {
+            to.write_all(b"contents")?;
+            Ok(None)
+        };
+        write_output(&path, false, fill).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"contents");
+
+        assert!(write_output(Path::new(""), false, fill).is_err());
+    }
+
+    #[test]
+    fn test_write_output_fill_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let fail = |_: &mut dyn Write| -> Result<Option<u32>> { bail!("no object") };
+
+        write_output(&path, true, fail).unwrap();
+        assert!(!path.exists());
+
+        assert!(write_output(&path, false, fail).is_err());
+        assert!(!path.exists());
+    }
+
+    /// An output in a directory that does not exist is an error, unless it is
+    /// optional.
+    #[test]
+    fn test_write_output_no_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing").join("out");
+        let fill = |_: &mut dyn Write| Ok(None);
+
+        write_output(&path, true, fill).unwrap();
+        assert!(write_output(&path, false, fill).is_err());
+        assert!(!path.exists());
+    }
 
     #[cfg(unix)]
     #[test]

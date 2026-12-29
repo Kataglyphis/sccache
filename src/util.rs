@@ -17,17 +17,21 @@ use blake3::Hasher as blake3_Hasher;
 use byteorder::{BigEndian, ByteOrder};
 use fs::File;
 use fs_err as fs;
+use memchr::memmem;
 use object::read::archive::ArchiveFile;
 use object::read::macho::{FatArch, MachOFatFile32, MachOFatFile64};
+use object::{Object as _, ObjectSection as _};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::env::consts::DLL_EXTENSION;
 use std::ffi::{OsStr, OsString};
 use std::hash::Hasher;
 use std::io::prelude::*;
 use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
 use std::str;
+use std::sync::LazyLock;
 use std::time::Duration;
 use std::time::{self, SystemTime};
 
@@ -38,6 +42,31 @@ pub const BASE64_URL_SAFE_ENGINE: base64::engine::GeneralPurpose =
     base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 pub const HASH_BUFFER_SIZE: usize = 128 * 1024;
+
+/// Reads `reader` to the end, passing each chunk read to `f`.
+///
+/// Goes through `std::io::copy`, whose buffer lives on the stack and is not
+/// zeroed for readers that can fill uninitialized memory, such as files and
+/// byte slices. Zeroing a buffer for each input costs more than hashing a
+/// typical header, which is what direct mode hashes the most, and keeping one
+/// around between calls keeps that memory allocated.
+fn read_chunks<R: Read + ?Sized>(reader: &mut R, f: impl FnMut(&[u8])) -> Result<()> {
+    struct Chunks<F>(F);
+
+    impl<F: FnMut(&[u8])> Write for Chunks<F> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            (self.0)(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    std::io::copy(reader, &mut Chunks(f))?;
+    Ok(())
+}
 
 #[derive(Clone)]
 pub struct Digest {
@@ -69,17 +98,10 @@ impl Digest {
     /// `each` before each time the digest is updated.
     pub fn reader_sync_with<R: Read, F: FnMut(&[u8])>(mut reader: R, mut each: F) -> Result<Self> {
         let mut m = Digest::default();
-        // A buffer of 128KB should give us the best performance.
-        // See https://eklitzke.org/efficient-file-copying-on-linux.
-        let mut buffer = [0; HASH_BUFFER_SIZE];
-        loop {
-            let count = reader.read(&mut buffer[..])?;
-            if count == 0 {
-                break;
-            }
-            each(&buffer[..count]);
-            m.update(&buffer[..count]);
-        }
+        read_chunks(&mut reader, |chunk| {
+            each(chunk);
+            m.update(chunk);
+        })?;
         Ok(m)
     }
 
@@ -124,15 +146,7 @@ impl Digest {
     fn update_from_file(&mut self, path: &Path) -> Result<()> {
         let mut file = File::open(path)
             .with_context(|| format!("Failed to open file for hashing: {path:?}"))?;
-        let mut buf = [0u8; HASH_BUFFER_SIZE];
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            self.update(&buf[..n]);
-        }
-        Ok(())
+        read_chunks(&mut file, |chunk| self.update(chunk))
     }
 
     /// Recursively collect all file paths within a directory.
@@ -311,20 +325,50 @@ impl TimeMacroFinder {
     }
 
     fn find_macros(&self, buffer: &[u8]) {
-        // TODO
-        // This could be made more efficient, either by using a regex for all
-        // three patterns, or by doing some SIMD trickery like `ccache` does.
-        //
-        // `ccache` reads the file twice, so we might actually already be
-        // winning in most cases... though they have an inode cache.
-        // In any case, let's only improve this if it ends up being slow.
-        if memchr::memmem::find(buffer, b"__TIMESTAMP__").is_some() {
-            self.found_timestamp.set(true);
+        // `__TIME` starts both `__TIME__` and `__TIMESTAMP__`, so one pass
+        // finds both. Headers are scanned on every compilation that misses
+        // the digest cache, and each pass costs about half as much as hashing.
+        // Once one of them is found, only the other is looked for, so that a
+        // file using one of them a lot does not stop at each use.
+        static TIME_PREFIX: LazyLock<memmem::Finder<'static>> =
+            LazyLock::new(|| memmem::Finder::new(b"__TIME"));
+        static TIME: LazyLock<memmem::Finder<'static>> =
+            LazyLock::new(|| memmem::Finder::new(b"__TIME__"));
+        static TIMESTAMP: LazyLock<memmem::Finder<'static>> =
+            LazyLock::new(|| memmem::Finder::new(b"__TIMESTAMP__"));
+        static DATE: LazyLock<memmem::Finder<'static>> =
+            LazyLock::new(|| memmem::Finder::new(b"__DATE__"));
+
+        let mut rest = buffer;
+        loop {
+            match (self.found_time.get(), self.found_timestamp.get()) {
+                (true, true) => break,
+                (true, false) => {
+                    if TIMESTAMP.find(rest).is_some() {
+                        self.found_timestamp.set(true);
+                    }
+                    break;
+                }
+                (false, true) => {
+                    if TIME.find(rest).is_some() {
+                        self.found_time.set(true);
+                    }
+                    break;
+                }
+                (false, false) => {
+                    let Some(pos) = TIME_PREFIX.find(rest) else {
+                        break;
+                    };
+                    rest = &rest[pos + b"__TIME".len()..];
+                    if rest.starts_with(b"__") {
+                        self.found_time.set(true);
+                    } else if rest.starts_with(b"STAMP__") {
+                        self.found_timestamp.set(true);
+                    }
+                }
+            }
         }
-        if memchr::memmem::find(buffer, b"__TIME__").is_some() {
-            self.found_time.set(true);
-        }
-        if memchr::memmem::find(buffer, b"__DATE__").is_some() {
+        if !self.found_date.get() && DATE.find(buffer).is_some() {
             self.found_date.set(true);
         }
     }
@@ -347,6 +391,15 @@ impl TimeMacroFinder {
 
     pub fn new() -> Self {
         Default::default()
+    }
+
+    /// A finder for a file already known to contain the given macros.
+    pub fn with_found(date: bool, time: bool, timestamp: bool) -> Self {
+        let finder = Self::new();
+        finder.found_date.set(date);
+        finder.found_time.set(time);
+        finder.found_timestamp.set(timestamp);
+        finder
     }
 }
 
@@ -412,6 +465,10 @@ pub async fn hash_all_archives(
             let mut m = Digest::new();
             let archive_file = File::open(&path)
                 .with_context(|| format!("Failed to open file for hashing: {:?}", path))?;
+            // SAFETY: the mapping is private and read-only, so we never see our
+            // own writes. Truncating the file while it is mapped would raise
+            // SIGBUS; these are toolchain archives, not files rewritten while
+            // a compile that uses them is hashing them.
             let archive_mmap =
                 unsafe { memmap2::MmapOptions::new().map_copy_read_only(&archive_file)? };
 
@@ -432,17 +489,53 @@ pub async fn hash_all_archives(
         })
     });
 
-    let mut hashes = futures::future::try_join_all(iter).await?;
-    if let Some(i) = hashes.iter().position(|res| res.is_err()) {
-        return Err(hashes.swap_remove(i).unwrap_err());
-    }
+    let hashes = futures::future::try_join_all(iter)
+        .await?
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
 
     trace!(
         "Hashed {} files in {}",
         count,
         fmt_duration_as_secs(&start.elapsed())
     );
-    Ok(hashes.into_iter().map(|res| res.unwrap()).collect())
+    Ok(hashes)
+}
+
+/// Calculate the digest of each `--extern` input in `files`. A dylib, which is how a proc-macro
+/// is built, is hashed by its `.rustc` metadata alone, since on macOS the rest embeds its path.
+pub async fn hash_all_externs(
+    files: &[PathBuf],
+    pool: &tokio::runtime::Handle,
+) -> Result<Vec<String>> {
+    let start = time::Instant::now();
+    let count = files.len();
+    let iter = files.iter().map(|path| async move {
+        if path.extension() != Some(OsStr::new(DLL_EXTENSION)) {
+            return Digest::file(path, pool).await;
+        }
+        let library = path.clone();
+        pool.spawn_blocking(move || -> Result<String> {
+            let data = fs::read(&library)?;
+            let mut m = Digest::new();
+            m.update(rustc_metadata_section(&data).unwrap_or(&data));
+            Ok(m.finish())
+        })
+        .await?
+    });
+    let hashes = futures::future::try_join_all(iter).await?;
+    trace!(
+        "Hashed {} externs in {}",
+        count,
+        fmt_duration_as_secs(&start.elapsed())
+    );
+    Ok(hashes)
+}
+
+fn rustc_metadata_section(data: &[u8]) -> Option<&[u8]> {
+    let file = object::File::parse(data).ok()?;
+    let section = file.section_by_name(".rustc")?;
+    section.data().ok().filter(|bytes| !bytes.is_empty())
 }
 
 fn hash_regular_archive(m: &mut Digest, data: &[u8]) -> Result<()> {
@@ -460,15 +553,23 @@ pub fn fmt_duration_as_secs(duration: &Duration) -> String {
     format!("{}.{:03} s", duration.as_secs(), duration.subsec_millis())
 }
 
+/// Callback invoked with each complete stderr line (including its `\n`) as
+/// soon as it is read, before the process has exited.
+pub type StderrLineObserver = Box<dyn FnMut(&[u8]) + Send>;
+
 /// If `input`, write it to `child`'s stdin while also reading `child`'s stdout and stderr, then wait on `child` and return its status and output.
 ///
 /// This was lifted from `std::process::Child::wait_with_output` and modified
 /// to also write to stdin.
-async fn wait_with_input_output<T>(mut child: T, input: Option<Vec<u8>>) -> Result<process::Output>
+async fn wait_with_input_output<T>(
+    mut child: T,
+    input: Option<Vec<u8>>,
+    mut on_stderr_line: Option<StderrLineObserver>,
+) -> Result<process::Output>
 where
     T: CommandChild + 'static,
 {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     let stdin = input.and_then(|i| {
         child.take_stdin().map(|mut stdin| async move {
             stdin.write_all(&i).await.context("failed to write stdin")
@@ -494,10 +595,31 @@ where
         match stderr {
             Some(mut stderr) => {
                 let mut buf = Vec::new();
-                stderr
-                    .read_to_end(&mut buf)
-                    .await
-                    .context("failed to read stderr")?;
+                match on_stderr_line.as_mut() {
+                    None => {
+                        stderr
+                            .read_to_end(&mut buf)
+                            .await
+                            .context("failed to read stderr")?;
+                    }
+                    Some(observe) => {
+                        let mut reader = tokio::io::BufReader::new(stderr);
+                        loop {
+                            let start = buf.len();
+                            // rustc's JSON emitter writes each notification followed by `b"\n"`
+                            // so it should be safe to split.
+                            // https://github.com/rust-lang/rust/blob/5ceaf6608eb354c2f5bbb3b8d974caa367dac81c/compiler/rustc_errors/src/json.rs#L88
+                            let read = reader
+                                .read_until(b'\n', &mut buf)
+                                .await
+                                .context("failed to read stderr")?;
+                            if read == 0 {
+                                break;
+                            }
+                            observe(&buf[start..]);
+                        }
+                    }
+                }
                 Result::Ok(Some(buf))
             }
             None => Ok(None),
@@ -526,7 +648,20 @@ where
 ///
 /// If the command returns a non-successful exit status, an error of `SccacheError::ProcessError`
 /// will be returned containing the process output.
-pub async fn run_input_output<C>(mut command: C, input: Option<Vec<u8>>) -> Result<process::Output>
+pub async fn run_input_output<C>(command: C, input: Option<Vec<u8>>) -> Result<process::Output>
+where
+    C: RunCommand,
+{
+    run_input_output_observing(command, input, None).await
+}
+
+/// Like [`run_input_output`] but additionally hands every complete stderr line
+/// to `on_stderr_line` as it arrives.
+pub async fn run_input_output_observing<C>(
+    mut command: C,
+    input: Option<Vec<u8>>,
+    on_stderr_line: Option<StderrLineObserver>,
+) -> Result<process::Output>
 where
     C: RunCommand,
 {
@@ -541,7 +676,7 @@ where
         .spawn()
         .await?;
 
-    wait_with_input_output(child, input)
+    wait_with_input_output(child, input, on_stderr_line)
         .await
         .and_then(|output| {
             if output.status.success() {
@@ -552,16 +687,35 @@ where
         })
 }
 
+/// The `ExitStatus` of a process that exited with `code`.
+///
+/// On Unix `ExitStatus::from_raw` takes a wait status, not an exit code: given an exit code
+/// directly, -2 reads as "killed by signal 126" and 1 as signal 1.
+#[cfg(unix)]
+pub fn exit_status_from_code(code: i32) -> process::ExitStatus {
+    use std::os::unix::process::ExitStatusExt;
+    process::ExitStatus::from_raw((code & 0xff) << 8)
+}
+
+/// The `ExitStatus` of a process that exited with `code`.
+#[cfg(windows)]
+pub fn exit_status_from_code(code: i32) -> process::ExitStatus {
+    use std::os::windows::process::ExitStatusExt;
+    process::ExitStatus::from_raw(code as u32)
+}
+
 /// Write `data` to `writer` with bincode serialization, prefixed by a `u32` length.
 pub fn write_length_prefixed_bincode<W, S>(mut writer: W, data: S) -> Result<()>
 where
     W: Write,
     S: Serialize,
 {
-    let bytes = bincode::serialize(&data)?;
-    let mut len = [0; 4];
-    BigEndian::write_u32(&mut len, bytes.len() as u32);
-    writer.write_all(&len)?;
+    // One write: with TCP_NODELAY, writing the length on its own would send it
+    // as a separate packet whenever the body overflows the caller's BufWriter.
+    let mut bytes = vec![0; 4];
+    bincode::serialize_into(&mut bytes, &data)?;
+    let len = (bytes.len() - 4) as u32;
+    BigEndian::write_u32(&mut bytes[..4], len);
     writer.write_all(&bytes)?;
     writer.flush()?;
     Ok(())
@@ -712,6 +866,9 @@ pub fn wide_char_to_multi_byte(wide_char_str: &[u16]) -> std::io::Result<Vec<u8>
     if wide_char_str.is_empty() {
         return Ok(Vec::new());
     }
+    // SAFETY: the input pointer and length come from a live slice, the output
+    // buffer has the capacity the first call reported, and `set_len` only
+    // covers the bytes WideCharToMultiByte says it wrote.
     unsafe {
         // Get length of multibyte string
         let len = WideCharToMultiByte(
@@ -766,6 +923,9 @@ pub fn multi_byte_to_wide_char(
     if multi_byte_str.is_empty() {
         return Ok(vec![]);
     }
+    // SAFETY: the input pointer and length come from a live slice, the output
+    // buffer has the capacity the first call reported, and `set_len` only
+    // covers the characters MultiByteToWideChar says it wrote (0 on failure).
     unsafe {
         // Get length of UTF-16 string
         let len = MultiByteToWideChar(
@@ -859,6 +1019,10 @@ impl Timestamp {
             nanoseconds,
         }
     }
+
+    pub fn seconds(&self) -> i64 {
+        self.seconds
+    }
 }
 
 /// Adds a fallback for trying Unix's `ctime` semantics on Windows systems.
@@ -897,24 +1061,90 @@ impl Hasher for HashToDigest<'_> {
     }
 }
 
-/// Pipe `cmd`'s stdio to `/dev/null`, unless a specific env var is set.
+/// Close every file descriptor we inherited from whoever spawned us, keeping
+/// stdin/out/err and anything in `preserve`.
 #[cfg(not(windows))]
-pub fn daemonize() -> Result<()> {
-    use crate::jobserver::discard_inherited_jobserver;
-    use daemonix::Daemonize;
+fn close_inherited_fds(preserve: &[std::os::unix::io::RawFd]) {
+    use std::os::unix::io::RawFd;
+
+    let keep = |fd: RawFd| fd <= libc::STDERR_FILENO || preserve.contains(&fd);
+
+    // macOS/BSD: /dev/fd; Linux: /proc/self/fd
+    let listing = std::fs::read_dir("/dev/fd").or_else(|_| std::fs::read_dir("/proc/self/fd"));
+    let victims: Option<Vec<RawFd>> = listing.ok().map(|entries| {
+        entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<RawFd>().ok())
+            .filter(|fd| !keep(*fd))
+            .collect()
+    });
+
+    match victims {
+        Some(fds) => {
+            for fd in fds {
+                // SAFETY: called before anything else runs in the daemon, so no
+                // Rust object owns these inherited descriptors.
+                unsafe { libc::close(fd) };
+            }
+        }
+        // No fd directory to enumerate, so fall back to sweeping the whole
+        // range. Bounded by the soft limit rather than the hard one to keep
+        // this from turning into a million syscalls.
+        None => {
+            // SAFETY: sysconf has no preconditions.
+            let max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+            let max = if max < 0 {
+                4096
+            } else {
+                max.min(65536) as RawFd
+            };
+            for fd in (libc::STDERR_FILENO + 1)..max {
+                if !keep(fd) {
+                    // SAFETY: as above; closing an fd that isn't open is
+                    // harmless (EBADF).
+                    unsafe { libc::close(fd) };
+                }
+            }
+        }
+    }
+}
+
+/// Pipe `cmd`'s stdio to `/dev/null`, unless a specific env var is set.
+///
+/// `preserve_fds` lists descriptors the caller opened before daemonizing and
+/// still needs afterwards; everything else inherited is closed.
+#[cfg(not(windows))]
+pub fn daemonize(preserve_fds: &[std::os::unix::io::RawFd]) -> Result<()> {
+    use daemonix::Outcome;
     use std::env;
-    use std::mem;
 
     match env::var("SCCACHE_NO_DAEMON") {
         Ok(ref val) if val == "1" => {}
-        _ => {
-            Daemonize::new().start().context("failed to daemonize")?;
-        }
+        _ => match daemonize_with_parent() {
+            Outcome::Parent(Ok(parent)) => std::process::exit(parent.first_child_exit_code),
+            Outcome::Parent(Err(error)) | Outcome::Child(Err(error)) => {
+                return Err(error).context("failed to daemonize");
+            }
+            Outcome::Child(Ok(_)) => {}
+        },
     }
 
-    unsafe {
-        discard_inherited_jobserver();
-    }
+    daemonize_cleanup(preserve_fds)
+}
+
+/// Retain the original process so callers can wait for daemon startup.
+#[cfg(not(windows))]
+pub fn daemonize_with_parent() -> daemonix::Outcome<()> {
+    daemonix::Daemonize::new().execute()
+}
+
+/// Run after the final fork, before creating worker threads or async runtimes.
+#[cfg(not(windows))]
+pub fn daemonize_cleanup(preserve_fds: &[std::os::unix::io::RawFd]) -> Result<()> {
+    use std::env;
+    use std::mem;
+
+    close_inherited_fds(preserve_fds);
 
     static mut PREV_SIGSEGV: *mut libc::sigaction = std::ptr::null_mut();
     static mut PREV_SIGBUS: *mut libc::sigaction = std::ptr::null_mut();
@@ -925,6 +1155,9 @@ pub fn daemonize() -> Result<()> {
     // In order to assist with debugging crashes of the server we configure our
     // rlimit to allow runtime dumps and we also install a signal handler for
     // segfaults which at least prints out what just happened.
+    // SAFETY: this runs once, single-threaded, before the server starts, so
+    // nothing else touches the PREV_* statics; they are leaked so the handler
+    // can read them for the life of the process. A zeroed sigaction is valid.
     unsafe {
         match env::var("SCCACHE_ALLOW_CORE_DUMPS") {
             Ok(ref val) if val == "1" => {
@@ -961,6 +1194,8 @@ pub fn daemonize() -> Result<()> {
 
         impl Write for Stderr {
             fn write_str(&mut self, s: &str) -> Result {
+                // SAFETY: the pointer and length come from a live `&str`;
+                // write(2) is async-signal-safe.
                 unsafe {
                     let bytes = s.as_bytes();
                     libc::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len());
@@ -969,6 +1204,8 @@ pub fn daemonize() -> Result<()> {
             }
         }
 
+        // SAFETY: the PREV_* statics were set before the handler was installed
+        // and are never written again.
         unsafe {
             let _ = writeln!(Stderr, "signal {} received", signum);
 
@@ -986,33 +1223,57 @@ pub fn daemonize() -> Result<()> {
 
 /// This is a no-op on Windows.
 #[cfg(windows)]
-pub fn daemonize() -> Result<()> {
+pub fn daemonize(_preserve_fds: &[std::os::windows::io::RawHandle]) -> Result<()> {
     Ok(())
 }
 
-/// Disable connection pool to avoid broken connection between runtime
-///
-/// # TODO
-///
-/// We should refactor sccache current model to make sure that we only have
-/// one tokio runtime and keep reqwest alive inside it.
-///
-/// ---
-///
-/// More details could be found at https://github.com/mozilla/sccache/pull/1563
-#[cfg(any(feature = "dist-server", feature = "dist-client"))]
-pub fn new_reqwest_blocking_client() -> reqwest::blocking::Client {
-    let mut builder = reqwest::blocking::Client::builder();
+#[cfg(all(feature = "reqwest", not(target_os = "android")))]
+fn mozilla_root_certificates() -> reqwest::Result<Vec<reqwest::Certificate>> {
+    webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .map(|cert| reqwest::Certificate::from_der(cert.as_ref()))
+        .collect()
+}
 
-    // Query the native store; fallback if it's completely empty
-    if rustls_native_certs::load_native_certs().certs.is_empty() {
-        builder = builder.tls_certs_only(Vec::new());
-    }
+/// Create an async reqwest client builder using the platform verifier, augmented with
+/// Mozilla roots when the verifier supports additional trust anchors.
+#[cfg(feature = "reqwest")]
+pub(crate) fn new_reqwest_client_builder() -> reqwest::Result<reqwest::ClientBuilder> {
+    let builder = reqwest::Client::builder();
 
-    builder
+    // rustls-platform-verifier's Android backend intentionally has no
+    // `new_with_extra_roots`; adding roots there makes reqwest fail at build time.
+    #[cfg(target_os = "android")]
+    return Ok(builder);
+
+    #[cfg(not(target_os = "android"))]
+    Ok(builder.tls_certs_merge(mozilla_root_certificates()?))
+}
+
+/// Create a blocking reqwest client builder using the platform verifier, augmented with
+/// Mozilla roots when the verifier supports additional trust anchors.
+#[cfg(any_dist)]
+pub fn new_reqwest_blocking_builder() -> reqwest::Result<reqwest::blocking::ClientBuilder> {
+    let builder = reqwest::blocking::Client::builder();
+
+    // See `new_reqwest_client_builder`: Android cannot merge extra verifier roots.
+    #[cfg(target_os = "android")]
+    return Ok(builder);
+
+    #[cfg(not(target_os = "android"))]
+    Ok(builder.tls_certs_merge(mozilla_root_certificates()?))
+}
+
+/// Build the blocking HTTP client used by distributed sccache components.
+///
+/// `sccache-dist` is a separate crate in this package, so this helper is public.
+#[cfg(any_dist)]
+pub fn new_reqwest_blocking_client() -> reqwest::Result<reqwest::blocking::Client> {
+    new_reqwest_blocking_builder()?
+        // Disable pooling while sccache uses multiple runtimes; pooled connections can
+        // otherwise outlive the runtime that created them. See #1563.
         .pool_max_idle_per_host(0)
         .build()
-        .expect("http client must build with success")
 }
 
 fn unhex(b: u8) -> std::io::Result<u8> {
@@ -1113,12 +1374,21 @@ pub fn num_cpus() -> usize {
 /// Only paths that start with one of the basedirs are modified. The paths are expected to be
 /// in the format found in preprocessor output (e.g., `# 1 "/path/to/file"`).
 pub fn strip_basedirs<'a>(preprocessor_output: &'a [u8], basedirs: &[Vec<u8>]) -> Cow<'a, [u8]> {
+    replace_basedirs(preprocessor_output, basedirs, b"")
+}
+
+/// Like [`strip_basedirs`], but put `replacement` where each basedir was.
+pub fn replace_basedirs<'a>(
+    preprocessor_output: &'a [u8],
+    basedirs: &[Vec<u8>],
+    replacement: &[u8],
+) -> Cow<'a, [u8]> {
     if basedirs.is_empty() || preprocessor_output.is_empty() {
         return Cow::Borrowed(preprocessor_output);
     }
 
     trace!(
-        "Stripping basedirs from preprocessor output with length {}",
+        "Replacing basedirs in output with length {}",
         preprocessor_output.len(),
     );
 
@@ -1198,8 +1468,9 @@ pub fn strip_basedirs<'a>(preprocessor_output: &'a [u8], basedirs: &[Vec<u8>]) -
     for (match_pos, match_len) in filtered_matches {
         // Copy everything before the match
         result.extend_from_slice(&preprocessor_output[current_pos..match_pos]);
-        // Replace the basedir is removed completely, including trailing slash (it is expected, see
+        // The basedir is replaced including its trailing slash (it is expected, see
         // Config::basedir)
+        result.extend_from_slice(replacement);
         current_pos = match_pos + match_len;
     }
 
@@ -1207,6 +1478,163 @@ pub fn strip_basedirs<'a>(preprocessor_output: &'a [u8], basedirs: &[Vec<u8>]) -
     result.extend_from_slice(&preprocessor_output[current_pos..]);
 
     Cow::Owned(result)
+}
+
+/// The length of the basedir prefix of `path`, if it lies under one.
+///
+/// `path` is an absolute path encoded by [`encode_path`]. The length covers the
+/// trailing separator, so `path[..len]` is the basedir and `path[len..]` is the
+/// path relative to it. The longest basedir wins, as everywhere else.
+///
+/// Unlike [`strip_basedirs`] and [`strip_basedirs_from_arg`], which look for
+/// basedirs anywhere in a haystack that also holds non-path text, a path is all
+/// path, so this only matches at its start.
+pub fn basedir_prefix_len(path: &[u8], basedirs: &[Vec<u8>]) -> Option<usize> {
+    #[cfg(not(target_os = "windows"))]
+    let haystack: &[u8] = path;
+    #[cfg(target_os = "windows")]
+    let normalized = normalize_win_path(path);
+    #[cfg(target_os = "windows")]
+    let haystack: &[u8] = &normalized;
+
+    basedirs
+        .iter()
+        .filter(|basedir| basedir.ends_with(b"/") && haystack.starts_with(basedir))
+        .map(|basedir| basedir.len())
+        .max()
+}
+
+/// Strip the base directories from a single compiler argument, for hashing.
+///
+/// [`strip_basedirs`] looks for a basedir where preprocessor output would put
+/// one: at the start of a line, after a quote, after whitespace.  A compiler
+/// argument spells the same paths differently.  `-I/home/user/project/include`
+/// has no boundary at all before the path, and `-ffile-prefix-map` names a
+/// directory without a trailing slash, as in
+/// `-ffile-prefix-map=/home/user/project=.`, which is what keeps two checkouts
+/// of the same tree from agreeing on a hash.
+///
+/// Only the places where an argument is expected to spell a pathname are
+/// considered, rather than any offset that happens to match:
+///
+/// * the whole argument, as in a source file or the path of a separated
+///   option such as `-include-pch <path>`;
+/// * the value of an option written with an `=`, as in `--sysroot=<path>` or
+///   either half of `-ffile-prefix-map=<path>=<path>`;
+/// * the value glued to an option, as in `-I<path>`, `-L<path>` or
+///   `-external:I<path>`, also when it starts with a drive letter, as in
+///   `-IC:\path` or `/IC:\path`.
+///
+/// A basedir sitting anywhere else is left alone, so `-DROOT="/home/user/project"`
+/// keeps a definition the compiler will bake into the output verbatim.  A match
+/// also has to end where a path component ends, so `/home/user/project` does not
+/// match the start of `/home/user/project-docs`.  The longest basedir wins, so a
+/// nested one takes precedence over the tree that contains it.
+pub fn strip_basedirs_from_arg<'a>(arg: &'a [u8], basedirs: &[Vec<u8>]) -> Cow<'a, [u8]> {
+    if basedirs.is_empty() || arg.is_empty() {
+        return Cow::Borrowed(arg);
+    }
+
+    // We must return the original argument on all platforms, so we only
+    // normalize a copy for searching.
+    #[cfg(not(target_os = "windows"))]
+    let haystack: &[u8] = arg;
+    #[cfg(target_os = "windows")]
+    let normalized = normalize_win_path(arg);
+    #[cfg(target_os = "windows")]
+    let haystack: &[u8] = &normalized;
+
+    let mut order: Vec<usize> = (0..basedirs.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(basedirs[i].len()));
+
+    let mut result: Option<Vec<u8>> = None;
+    let mut copied = 0;
+    for pos in pathname_positions(haystack) {
+        if pos < copied {
+            // Inside a basedir we already stripped.
+            continue;
+        }
+        let rest = &haystack[pos..];
+        let mut matched = 0;
+        for &i in &order {
+            // Basedirs carry a trailing slash, see Config::basedirs. A path
+            // component can also end at the end of the argument, or at a
+            // separator such as the `=` of -ffile-prefix-map.
+            let with_slash = basedirs[i].as_slice();
+            let bare = &with_slash[..with_slash.len() - 1];
+            if rest.starts_with(with_slash) {
+                matched = with_slash.len();
+            } else if rest.starts_with(bare) && matches!(rest.get(bare.len()), None | Some(b'=')) {
+                matched = bare.len();
+            }
+            if matched > 0 {
+                trace!(
+                    "Matched basedir {} at position {} of argument",
+                    String::from_utf8_lossy(with_slash),
+                    pos
+                );
+                break;
+            }
+        }
+        if matched > 0 {
+            let out = result.get_or_insert_with(|| Vec::with_capacity(arg.len()));
+            out.extend_from_slice(&arg[copied..pos]);
+            copied = pos + matched;
+        }
+    }
+
+    match result {
+        Some(mut out) => {
+            out.extend_from_slice(&arg[copied..]);
+            Cow::Owned(out)
+        }
+        None => Cow::Borrowed(arg),
+    }
+}
+
+/// The offsets in a compiler argument where a pathname can begin.
+///
+/// See [`strip_basedirs_from_arg`] for what they are and why the rest of the
+/// argument is off limits.
+fn pathname_positions(arg: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    // The value glued to an option starts where the option name ends:
+    // `-I/path` yields 2, `-isystem/path` 8 and `-external:I/path` 11. A drive
+    // letter belongs to the value even though it reads like part of the name:
+    // `-IC:\path` yields 2. Options spelled with a `/` glue only a drive
+    // letter, as in `/IC:\path`; otherwise the `/` starts an absolute path.
+    let glued = match arg.first() {
+        Some(b'-' | b'/') => {
+            let end = 1 + arg[1..]
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+                .count();
+            let drive = end >= 4
+                && arg[end - 2].is_ascii_alphabetic()
+                && arg[end - 1] == b':'
+                && matches!(arg.get(end), Some(b'/' | b'\\'));
+            if drive {
+                Some(end - 2)
+            } else if arg[0] == b'-' {
+                Some(end)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    // The whole argument, the value of each `=`-separated option, and the one
+    // glued position, in ascending order and without duplicates.
+    let equals = arg
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| **b == b'=')
+        .map(|(i, _)| i + 1);
+
+    let mut positions: Vec<usize> = std::iter::once(0).chain(glued).chain(equals).collect();
+    positions.sort_unstable();
+    positions.dedup();
+    positions.into_iter().filter(move |&p| p < arg.len())
 }
 
 /// Double every `/` in a normalized path.
@@ -1225,6 +1653,18 @@ fn double_path_separators(path: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Environment variable names are case-insensitive on Windows.
+pub fn env_var_name_matches(key: &OsStr, name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        key.eq_ignore_ascii_case(name)
+    }
+    #[cfg(not(windows))]
+    {
+        key == name
+    }
 }
 
 /// Normalize path for case-insensitive comparison.
@@ -1277,8 +1717,11 @@ pub fn normalize_win_path(path: &[u8]) -> Vec<u8> {
         // Validate and decode the UTF-8 sequence
         match std::str::from_utf8(&path[i..i + char_len]) {
             Ok(s) => {
-                // Valid UTF-8, lowercase it
-                result.extend_from_slice(s.to_lowercase().as_bytes());
+                // Valid UTF-8, lowercase it. Callers use offsets in the result to cut the
+                // original, so keep a character whose lowercase form has another length.
+                let lower = s.to_lowercase();
+                let s = if lower.len() == s.len() { &lower } else { s };
+                result.extend_from_slice(s.as_bytes());
                 i += char_len;
             }
             Err(_) => {
@@ -1370,11 +1813,222 @@ pub fn resolve_compiler_avoiding_wrapper(
     executable.to_path_buf()
 }
 
+/// Creates a named pipe at `path`, for tests of code that must not block on a FIFO.
+#[cfg(all(test, unix))]
+pub(crate) fn make_fifo(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_path` is a valid NUL-terminated string for the duration of the call.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Digest, OsStrExt, TimeMacroFinder, resolve_compiler_avoiding_wrapper};
+    use super::{
+        Digest, OsStrExt, TimeMacroFinder, exit_status_from_code, hash_all_archives,
+        hash_all_externs, resolve_compiler_avoiding_wrapper,
+    };
+    use crate::test::utils::single_threaded_runtime;
+    use object::write::Object as WriteObject;
+    use object::{Architecture, BinaryFormat, Endianness, SectionKind};
+    use std::env::consts::DLL_EXTENSION;
     use std::ffi::{OsStr, OsString};
     use std::path::Path;
+
+    fn object_with(metadata: &[u8], code: &[u8]) -> Vec<u8> {
+        let mut obj = WriteObject::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+        let text = obj.add_section(Vec::new(), b".text".to_vec(), SectionKind::Text);
+        obj.append_section_data(text, code, 1);
+        let rustc = obj.add_section(Vec::new(), b".rustc".to_vec(), SectionKind::Data);
+        obj.append_section_data(rustc, metadata, 1);
+        obj.write().unwrap()
+    }
+
+    // Dist JWT secrets and PKCE values are stored or sent in this form, so the
+    // alphabet and lack of padding must not change.
+    #[test]
+    fn test_base64_url_safe_engine_output() {
+        use base64::Engine;
+        let engine = super::BASE64_URL_SAFE_ENGINE;
+        assert_eq!(engine.encode([0xfb, 0xff]), "-_8");
+        assert_eq!(engine.decode("-_8").unwrap(), [0xfb, 0xff]);
+        assert!(engine.decode("-_8=").is_err());
+    }
+
+    #[test]
+    fn test_hash_all_externs_hashes_a_dylib_by_its_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, bytes: Vec<u8>| {
+            let path = dir.path().join(format!("{name}.{DLL_EXTENSION}"));
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let files = [
+            write("a", object_with(b"meta", b"code")),
+            write("b", object_with(b"meta", b"other code, longer")),
+            write("c", object_with(b"changed", b"code")),
+        ];
+
+        let runtime = single_threaded_runtime();
+        let hashes = runtime
+            .block_on(hash_all_externs(&files, runtime.handle()))
+            .unwrap();
+        assert_eq!(hashes[0], hashes[1]);
+        assert_ne!(hashes[0], hashes[2]);
+    }
+
+    fn coff_archive(members: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut archive = b"!<arch>\n".to_vec();
+        for (name, data) in members {
+            let mut header = [b' '; 60];
+            header[..name.len()].copy_from_slice(name.as_bytes());
+            let size = data.len().to_string();
+            header[48..48 + size.len()].copy_from_slice(size.as_bytes());
+            header[58..].copy_from_slice(b"`\n");
+            archive.extend_from_slice(&header);
+            archive.extend_from_slice(data);
+            if data.len() % 2 != 0 {
+                archive.push(b'\n');
+            }
+        }
+        archive
+    }
+
+    #[test]
+    fn test_hash_all_archives_skips_ec_symbol_table() {
+        // llvm-ar omits the `//` names table when every member name fits in
+        // the header; object < 0.40 then returned `/<ECSYMBOLS>/` as a member.
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, ec_symbols: &[u8], code: &[u8]| {
+            let path = dir.path().join(name);
+            let archive = coff_archive(&[
+                ("/", &[0; 4]),
+                ("/", &[0; 4]),
+                ("/<ECSYMBOLS>/", ec_symbols),
+                ("foo.obj/", code),
+            ]);
+            std::fs::write(&path, archive).unwrap();
+            path
+        };
+        let files = [
+            write("a.lib", &[1, 0, 1, 0], b"code"),
+            write("b.lib", &[2, 0, 2, 0], b"code"),
+            write("c.lib", &[1, 0, 1, 0], b"changed"),
+        ];
+
+        let runtime = single_threaded_runtime();
+        let hashes = runtime
+            .block_on(hash_all_archives(&files, runtime.handle()))
+            .unwrap();
+        assert_eq!(hashes[0], hashes[1]);
+        assert_ne!(hashes[0], hashes[2]);
+    }
+
+    #[test]
+    fn test_hash_all_archives_reports_unreadable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good.lib");
+        std::fs::write(&good, coff_archive(&[("foo.obj/", b"code")])).unwrap();
+        let missing = dir.path().join("missing.lib");
+
+        let runtime = single_threaded_runtime();
+        let err = runtime
+            .block_on(hash_all_archives(&[good, missing], runtime.handle()))
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("missing.lib"),
+            "the error should name the file that failed: {err:#}"
+        );
+    }
+
+    #[test]
+    fn test_reader_sync_across_buffer_sizes() {
+        use super::HASH_BUFFER_SIZE;
+        // `std::io::copy` reads 8KB at a time (std's `DEFAULT_BUF_SIZE`):
+        // sizes around the end of the first and second chunks, and around
+        // `HASH_BUFFER_SIZE`, the chunk size used before.
+        const COPY_CHUNK: usize = 8 * 1024;
+        let boundaries = [COPY_CHUNK, 2 * COPY_CHUNK, HASH_BUFFER_SIZE];
+        for boundary in boundaries {
+            for len in [boundary - 1, boundary, boundary + 1] {
+                let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+                let mut expected = Digest::new();
+                expected.update(&data);
+                let expected = expected.finish();
+                assert_eq!(Digest::reader_sync(data.as_slice()).unwrap(), expected);
+            }
+            // A time macro split by the chunk boundary is still found.
+            let mut data = vec![0u8; boundary + HASH_BUFFER_SIZE];
+            let start = boundary - b"__TIME__".len() / 2;
+            data[start..][..b"__TIME__".len()].copy_from_slice(b"__TIME__");
+            let finder = Digest::reader_sync_time_macros(data.as_slice()).unwrap().1;
+            assert!(finder.found_time());
+        }
+    }
+
+    #[test]
+    fn test_exit_status_from_code() {
+        assert!(exit_status_from_code(0).success());
+        assert_eq!(exit_status_from_code(1).code(), Some(1));
+        assert_eq!(exit_status_from_code(255).code(), Some(255));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_exit_status_from_code_is_not_a_signal() {
+        use std::os::unix::process::ExitStatusExt;
+        for code in [1, 2, 126, 127, 255, -2] {
+            let status = exit_status_from_code(code);
+            assert_eq!(status.signal(), None, "exit code {code}");
+            assert_eq!(status.code(), Some(code & 0xff), "exit code {code}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_exit_status_from_code_keeps_the_code() {
+        assert_eq!(exit_status_from_code(-2).code(), Some(-2));
+    }
+
+    #[cfg(all(any_dist, target_os = "linux"))]
+    #[test]
+    #[serial_test::serial(reqwest_tls_env)]
+    fn blocking_http_client_builds_with_invalid_native_ca_paths() -> reqwest::Result<()> {
+        temp_env::with_vars(
+            [
+                ("SSL_CERT_FILE", Some("/sccache-test-no-cert-file.crt")),
+                ("SSL_CERT_DIR", Some("/sccache-test-no-cert-dir")),
+            ],
+            || {
+                assert!(
+                    reqwest::blocking::Client::builder().build().is_err(),
+                    "test environment must reproduce the empty native trust-store failure"
+                );
+                super::new_reqwest_blocking_client().map(drop)
+            },
+        )
+    }
+
+    #[test]
+    fn test_hash_all_externs_hashes_whole_files_without_rustc_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let rlib = dir.path().join("libfoo.rlib");
+        let not_an_object = dir.path().join(format!("libbar.{DLL_EXTENSION}"));
+        let missing = dir.path().join(format!("libmissing.{DLL_EXTENSION}"));
+        std::fs::write(&rlib, b"an rlib").unwrap();
+        std::fs::write(&not_an_object, b"not an object file").unwrap();
+
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle();
+        let whole = |path| runtime.block_on(Digest::file(path, pool)).unwrap();
+        let files = [rlib.clone(), not_an_object.clone()];
+        let hashes = runtime.block_on(hash_all_externs(&files, pool)).unwrap();
+        assert_eq!(hashes, vec![whole(&rlib), whole(&not_an_object)]);
+
+        let missing_result = runtime.block_on(hash_all_externs(&[missing], pool));
+        assert!(missing_result.is_err());
+    }
 
     #[test]
     fn test_resolve_compiler_avoiding_ccache_filters_path() {
@@ -1653,6 +2307,158 @@ mod tests {
     }
 
     #[test]
+    fn test_strip_basedirs_from_arg() {
+        let basedir = b"/home/user/project/".to_vec();
+        let strip = |arg: &[u8]| {
+            super::strip_basedirs_from_arg(arg, std::slice::from_ref(&basedir)).into_owned()
+        };
+
+        // The flag that ties an object file to one checkout: the tree is named
+        // without a trailing slash, so the path component ends at the `=`.
+        assert_eq!(
+            strip(b"-ffile-prefix-map=/home/user/project=."),
+            b"-ffile-prefix-map==."
+        );
+        assert_eq!(
+            strip(b"-ffile-prefix-map=/home/user/project/build=."),
+            b"-ffile-prefix-map=build=."
+        );
+        assert_eq!(
+            strip(b"-ffile-prefix-map=/home/user/project/build/=build/"),
+            b"-ffile-prefix-map=build/=build/"
+        );
+
+        // Paths with no boundary before them.
+        assert_eq!(strip(b"-I/home/user/project/include"), b"-Iinclude");
+        assert_eq!(strip(b"/home/user/project/src/main.c"), b"src/main.c");
+
+        // A sibling directory that merely starts with the same bytes is not a
+        // match, in either spelling.
+        assert_eq!(
+            strip(b"-I/home/user/project-docs/include"),
+            b"-I/home/user/project-docs/include"
+        );
+        assert_eq!(
+            strip(b"-ffile-prefix-map=/home/user/project-docs=."),
+            b"-ffile-prefix-map=/home/user/project-docs=."
+        );
+
+        // Untouched without basedirs, and when nothing matches.
+        assert_eq!(
+            &*super::strip_basedirs_from_arg(b"-ffile-prefix-map=/home/user/project=.", &[]),
+            b"-ffile-prefix-map=/home/user/project=."
+        );
+        assert_eq!(strip(b"-O2"), b"-O2");
+        assert_eq!(strip(b""), b"");
+    }
+
+    #[test]
+    fn test_strip_basedirs_from_arg_only_at_pathname_positions() {
+        let basedir = b"/home/user/project/".to_vec();
+        let strip = |arg: &[u8]| {
+            super::strip_basedirs_from_arg(arg, std::slice::from_ref(&basedir)).into_owned()
+        };
+
+        // A macro definition the compiler bakes into the output verbatim: the
+        // path is inside a string literal, not where a pathname is expected.
+        assert_eq!(
+            strip(b"-DROOT=\"/home/user/project\""),
+            b"-DROOT=\"/home/user/project\""
+        );
+
+        // Not the value of an option, just a path further along in one.
+        assert_eq!(
+            strip(b"-Wl,-rpath,/home/user/project/lib"),
+            b"-Wl,-rpath,/home/user/project/lib"
+        );
+        assert_eq!(
+            strip(b"-fplugin-arg-p=x/home/user/project/y"),
+            b"-fplugin-arg-p=x/home/user/project/y"
+        );
+
+        // The value glued to a short option, however long its name.
+        assert_eq!(
+            strip(b"-isystem/home/user/project/abseil"),
+            b"-isystemabseil"
+        );
+        assert_eq!(strip(b"-L/home/user/project/lib"), b"-Llib");
+        assert_eq!(
+            strip(b"-external:I/home/user/project/include"),
+            b"-external:Iinclude"
+        );
+
+        // The value of an =-separated option, and both halves of a prefix map.
+        assert_eq!(strip(b"--sysroot=/home/user/project/sys"), b"--sysroot=sys");
+        assert_eq!(
+            strip(b"-ffile-prefix-map=/home/user/project/build=/home/user/project"),
+            b"-ffile-prefix-map=build="
+        );
+    }
+
+    #[test]
+    fn test_strip_basedirs_from_arg_drive_letter() {
+        // The basedir and arguments in the form normalize_win_path gives them
+        // on Windows, lowercase with forward slashes, so this runs anywhere.
+        let basedir = b"c:/users/user/project/".to_vec();
+        let strip = |arg: &[u8]| {
+            super::strip_basedirs_from_arg(arg, std::slice::from_ref(&basedir)).into_owned()
+        };
+
+        // `-external:I` and `/I` are MSVC spellings.
+        assert_eq!(strip(b"-ic:/users/user/project/include"), b"-iinclude");
+        assert_eq!(
+            strip(b"-external:ic:/users/user/project/third_party/include"),
+            b"-external:ithird_party/include"
+        );
+        assert_eq!(strip(b"/ic:/users/user/project/include"), b"/iinclude");
+
+        // A quoted definition and a sibling directory are left alone.
+        assert_eq!(
+            strip(b"-droot=\"c:/users/user/project\""),
+            b"-droot=\"c:/users/user/project\""
+        );
+        assert_eq!(
+            strip(b"-ic:/users/user/project-docs/include"),
+            b"-ic:/users/user/project-docs/include"
+        );
+    }
+
+    #[test]
+    fn test_strip_basedirs_from_arg_skips_positions_inside_a_match() {
+        // A directory whose name contains an `=` is legal, and it puts one of
+        // the positions where an option value could start inside the basedir
+        // itself. If a second basedir then matches at that position, the two
+        // matches overlap, and the tail of the first directory name must not
+        // be stripped a second time.
+        let basedirs = vec![b"/home/user/a=/b/".to_vec(), b"/b/".to_vec()];
+        let strip = |arg: &[u8]| super::strip_basedirs_from_arg(arg, &basedirs).into_owned();
+
+        assert_eq!(strip(b"-I/home/user/a=/b/include"), b"-Iinclude");
+        assert_eq!(strip(b"/home/user/a=/b/src/main.c"), b"src/main.c");
+        assert_eq!(strip(b"--sysroot=/home/user/a=/b/sys"), b"--sysroot=sys");
+    }
+
+    #[test]
+    fn test_strip_basedirs_from_arg_longest_match_wins() {
+        // A build directory nested inside the tree, both listed.
+        let basedirs = vec![
+            b"/home/user/project/".to_vec(),
+            b"/home/user/project/build/".to_vec(),
+        ];
+        assert_eq!(
+            &*super::strip_basedirs_from_arg(
+                b"-ffile-prefix-map=/home/user/project/build=.",
+                &basedirs
+            ),
+            b"-ffile-prefix-map==."
+        );
+        assert_eq!(
+            &*super::strip_basedirs_from_arg(b"-ffile-prefix-map=/home/user/project=.", &basedirs),
+            b"-ffile-prefix-map==."
+        );
+    }
+
+    #[test]
     fn test_strip_basedir_simple() {
         // Simple cases
         let basedir = b"/home/user/project/".to_vec();
@@ -1850,8 +2656,8 @@ mod tests {
         // Test with Turkish İ (special case)
         let input = "C:\\İstanbul\\DİREKTÖRY".as_bytes();
         let normalized = super::normalize_win_path(input);
-        // Turkish İ lowercases to i with dot
-        let expected = "c:/i\u{307}stanbul/di\u{307}rektöry".as_bytes();
+        // Turkish İ is kept, because its lowercase form is one byte longer
+        let expected = "c:/İstanbul/dİrektöry".as_bytes();
         assert_eq!(normalized, expected);
     }
 
@@ -1892,6 +2698,35 @@ mod tests {
         let mut expected = b"c:/users/test".to_vec();
         expected.push(0xC3);
         assert_eq!(normalized, expected);
+    }
+
+    #[test]
+    fn test_basedir_prefix_len_without_trailing_separator() {
+        assert_eq!(
+            super::basedir_prefix_len(b"project/x.h", &[b"project".to_vec()]),
+            None
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_strip_basedir_windows_lowercase_length_change() {
+        let basedir = b"c:/proj/".to_vec();
+        // The lowercase form of U+212A is shorter, the one of U+0130 is longer.
+        for c in ["\u{212A}", "\u{0130}"] {
+            let input = format!("\"{c}\"; int v = 1; \"C:/proj/a.c\"");
+            let expected = format!("\"{c}\"; int v = 1; \"a.c\"");
+            assert_eq!(
+                &*super::strip_basedirs(input.as_bytes(), std::slice::from_ref(&basedir)),
+                expected.as_bytes()
+            );
+            let arg = format!("-D{c}=C:\\proj\\a.c");
+            let expected = format!("-D{c}=a.c");
+            assert_eq!(
+                &*super::strip_basedirs_from_arg(arg.as_bytes(), std::slice::from_ref(&basedir)),
+                expected.as_bytes()
+            );
+        }
     }
 
     #[test]
@@ -1986,5 +2821,34 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(h1, h2);
+    }
+
+    #[test]
+    fn test_write_length_prefixed_bincode_single_write() {
+        use super::write_length_prefixed_bincode;
+        use byteorder::{BigEndian, ByteOrder};
+        use std::io::Write;
+
+        #[derive(Default)]
+        struct Writes(Vec<Vec<u8>>);
+        impl Write for Writes {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.push(buf.to_vec());
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let data = vec![7u8; 20_000];
+        let mut writes = Writes::default();
+        write_length_prefixed_bincode(&mut writes, &data).unwrap();
+
+        assert_eq!(writes.0.len(), 1);
+        let frame = &writes.0[0];
+        let body = bincode::serialize(&data).unwrap();
+        assert_eq!(BigEndian::read_u32(&frame[..4]) as usize, body.len());
+        assert_eq!(&frame[4..], &body[..]);
     }
 }

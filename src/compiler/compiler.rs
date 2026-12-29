@@ -13,7 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::cache::{Cache, CacheWrite, DecompressionFailure, FileObjectSource, Storage};
+use crate::cache::utils::get_file_mode;
+use crate::cache::{
+    Cache, CacheRead, CacheWrite, DecompressionFailure, FileObjectSource, Storage, write_output,
+};
 use crate::compiler::args::*;
 use crate::compiler::c::{CCompiler, CCompilerKind};
 use crate::compiler::cicc::Cicc;
@@ -26,6 +29,7 @@ use crate::compiler::msvc::Msvc;
 use crate::compiler::nvcc::Nvcc;
 use crate::compiler::nvcc::NvccHostCompiler;
 use crate::compiler::nvhpc::Nvhpc;
+use crate::compiler::preprocessor_cache::{mangle_depfile, unmangle_depfile};
 use crate::compiler::ptxas::Ptxas;
 use crate::compiler::rust::{Rust, RustupProxy};
 use crate::compiler::tasking_vx::TaskingVX;
@@ -35,7 +39,10 @@ use crate::dist::pkg;
 use crate::lru_disk_cache;
 use crate::mock_command::{CommandChild, CommandCreatorSync, RunCommand, exit_status};
 use crate::server;
-use crate::util::{fmt_duration_as_secs, resolve_compiler_avoiding_wrapper, run_input_output};
+use crate::util::{
+    Digest, StderrLineObserver, fmt_duration_as_secs, resolve_compiler_avoiding_wrapper,
+    run_input_output, run_input_output_observing,
+};
 use crate::{counted_array, dist};
 use async_trait::async_trait;
 use filetime::FileTime;
@@ -44,6 +51,7 @@ use fs_err as fs;
 use itertools::Itertools as _;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::future::Future;
@@ -52,7 +60,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{self, Stdio};
 use std::str;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -166,6 +174,14 @@ pub struct SingleCompileCommand {
     pub arguments: Vec<OsString>,
     pub env_vars: Vec<(OsString, OsString)>,
     pub cwd: PathBuf,
+    /// Whether this compiler participates in the GNU make jobserver.
+    ///
+    /// Deliberately a field rather than a defaulted builder method: the
+    /// compiler then makes every frontend answer, so a new one cannot
+    /// silently get this wrong. Getting it wrong in the `true` direction
+    /// costs a `fork` per compile; in the `false` direction it costs `rustc`
+    /// its parallelism limit, which is what the jobserver exists to enforce.
+    pub share_jobserver: bool,
 }
 
 #[async_trait]
@@ -185,7 +201,7 @@ impl CompileCommandImpl for SingleCompileCommand {
 
     async fn execute<T>(
         &self,
-        _: &server::SccacheService<T>,
+        service: &server::SccacheService<T>,
         creator: &T,
     ) -> Result<process::Output>
     where
@@ -196,15 +212,29 @@ impl CompileCommandImpl for SingleCompileCommand {
             arguments,
             env_vars,
             cwd,
+            share_jobserver,
         } = self;
         // Resolve compiler avoiding ccache wrappers to prevent double-caching.
         let resolved_executable = resolve_compiler_avoiding_wrapper(executable, env_vars);
-        let mut cmd = creator.clone().new_command_sync(&resolved_executable);
-        cmd.args(arguments)
-            .env_clear()
-            .envs(env_vars.clone())
-            .current_dir(cwd);
-        run_input_output(cmd, None).await
+        let mut cmd = creator
+            .clone()
+            .new_command_with_env(&resolved_executable, env_vars.iter().cloned());
+        cmd.args(arguments).current_dir(cwd);
+        if *share_jobserver {
+            cmd.share_jobserver();
+        }
+        match service.notification_tx() {
+            Some(tx) => {
+                let tx = tx.clone();
+                let observer: StderrLineObserver = Box::new(move |line| {
+                    if super::rust::is_rmeta_artifact_notification(line) {
+                        let _ = tx.unbounded_send(line.to_vec());
+                    }
+                });
+                run_input_output_observing(cmd, None, Some(observer)).await
+            }
+            None => run_input_output(cmd, None).await,
+        }
     }
 }
 
@@ -220,7 +250,34 @@ pub enum CompilerKind {
 // Used for tests
 // Need to be consistent with `Language`
 #[allow(dead_code)]
-const EXPECTED_LANGUAGE_COUNT: usize = 21;
+const EXPECTED_LANGUAGE_COUNT: usize = 22;
+
+const DEFAULT_CACHE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a cache lookup may take before the compilation runs locally
+/// instead, from `SCCACHE_CACHE_READ_TIMEOUT_SECS`.
+fn cache_read_timeout() -> Duration {
+    static TIMEOUT: LazyLock<Duration> = LazyLock::new(|| {
+        parse_cache_read_timeout(env::var("SCCACHE_CACHE_READ_TIMEOUT_SECS").ok().as_deref())
+    });
+    *TIMEOUT
+}
+
+fn parse_cache_read_timeout(value: Option<&str>) -> Duration {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return DEFAULT_CACHE_READ_TIMEOUT;
+    };
+    match value.parse::<u64>() {
+        Ok(secs) if secs > 0 => Duration::from_secs(secs),
+        _ => {
+            warn!(
+                "Ignoring invalid SCCACHE_CACHE_READ_TIMEOUT_SECS value {value:?}, using {}s",
+                DEFAULT_CACHE_READ_TIMEOUT.as_secs()
+            );
+            DEFAULT_CACHE_READ_TIMEOUT
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Language {
@@ -246,6 +303,7 @@ pub enum Language {
     Rust,
     Hip,
     CxxModule,
+    LlvmIr,
 }
 
 impl Language {
@@ -303,6 +361,7 @@ impl Language {
             Language::Rust => "rust",
             Language::Hip => "hip",
             Language::CxxModule => "c++-module",
+            Language::LlvmIr => "llvm-ir",
         }
     }
 
@@ -315,6 +374,7 @@ impl Language {
                 | Language::ObjectiveCPreprocessed
                 | Language::ObjectiveCxxPreprocessed
                 | Language::Rust
+                | Language::LlvmIr
         )
     }
 
@@ -365,6 +425,7 @@ impl Language {
             Language::Hip => Some("hip"),
             Language::GenericHeader => None, // Let the compiler decide
             Language::CxxModule => Some("c++-module"),
+            Language::LlvmIr => Some("ir"),
         }
     }
 
@@ -405,6 +466,7 @@ impl CompilerKind {
             Language::Cubin => "CUBIN",
             Language::Rust => "Rust",
             Language::Hip => "HIP",
+            Language::LlvmIr => "LLVM IR",
         }
         .to_string()
     }
@@ -556,7 +618,7 @@ where
             out_pretty,
             fmt_duration_as_secs(&start.elapsed())
         );
-        let (key, compilation, weak_toolchain_key) = match result {
+        let (key, compilation, weak_toolchain_key, direct_cache_type) = match result {
             Err(e) => {
                 return match e.downcast::<ProcessError>() {
                     Ok(ProcessError(output)) => {
@@ -570,7 +632,8 @@ where
                 key,
                 compilation,
                 weak_toolchain_key,
-            }) => (key, compilation, weak_toolchain_key),
+                direct_cache_type,
+            }) => (key, compilation, weak_toolchain_key, direct_cache_type),
         };
         debug!("[{}]: Hash key: {}", out_pretty, key);
         // If `ForceRecache` is enabled, we won't check the cache.
@@ -587,7 +650,7 @@ where
 
         // Set a maximum time limit for the cache to respond before we forge
         // ahead ourselves with a compilation.
-        let timeout = Duration::new(60, 0);
+        let timeout = cache_read_timeout();
         let cache_status = async {
             let res = tokio::time::timeout(timeout, cache_status).await;
             let duration = start.elapsed();
@@ -602,6 +665,7 @@ where
                 ..output
             })
             .collect::<Vec<_>>();
+        let depfile_root = compilation.depfile_root().map(Path::to_path_buf);
 
         let lookup = match cache_status.await {
             (Ok(Ok(Cache::Hit(mut entry))), duration) => {
@@ -612,7 +676,7 @@ where
                 );
                 let output = process::Output {
                     status: exit_status(0),
-                    stdout: entry.get_stdout(),
+                    stdout: compilation.cached_stdout(entry.get_stdout()),
                     stderr: entry.get_stderr(),
                 };
 
@@ -626,20 +690,28 @@ where
                     // file - just leave that one alone and don't overwrite it from the cache.
                     outputs
                         .iter()
-                        .filter(|fobj_source| fobj_source.key != "d") // key "d" means dependency file
+                        .filter(|fobj_source| fobj_source.key != DEPFILE_KEY)
                         .cloned()
                         .collect()
                 } else {
                     // In this mode, no local preprocessing was done, so the dependency file (if any)
                     // has not been created. But in this mode, the cache key also includes a lot of
                     // information about filenames (and less relevant here, file hashes), so it *is* safe
-                    // to restore the dependency file from the cache.
+                    // to restore the dependency file from the cache. Basedirs leave the tree root out of
+                    // the key, so the dependency file is stored without it and gets this tree's root back.
                     outputs.clone()
                 };
 
-                let hit = CompileResult::CacheHit(duration);
-                match entry.extract_objects(filtered_outputs, &pool).await {
-                    Ok(()) => Ok(CacheLookupResult::Success(hit, output)),
+                let hit = CompileResult::CacheHit(duration, direct_cache_type);
+                match extract_outputs(entry, filtered_outputs, depfile_root.clone(), &pool).await {
+                    Ok(true) => Ok(CacheLookupResult::Success(hit, output)),
+                    Ok(false) => {
+                        debug!(
+                            "[{}]: Cached dependency file needs a basedir this compilation cannot put back",
+                            out_pretty
+                        );
+                        Ok(CacheLookupResult::Miss(MissType::Normal))
+                    }
                     Err(e) => {
                         if e.downcast_ref::<DecompressionFailure>().is_some() {
                             debug!("[{}]: Failed to decompress object", out_pretty);
@@ -709,6 +781,10 @@ where
                     // This compilation only had enough information to find and use a cache entry (or to
                     // run a local compile, which doesn't need locally preprocessed code).
                     // For distributed compilation, the local preprocessing step still needs to be done.
+                    debug!(
+                        "[{}]: Preprocessing for a distributed compile after {:?}",
+                        out_pretty, miss_type
+                    );
                     return self
                         .get_cached_or_compile(
                             service,
@@ -776,7 +852,7 @@ where
                     fmt_duration_as_secs(&duration_compilation)
                 );
                 let start_create_artifact = Instant::now();
-                let mut entry = CacheWrite::from_objects(outputs, &pool)
+                let mut entry = outputs_to_cache_entry(outputs, depfile_root, &pool)
                     .await
                     .context("failed to zip up compiler outputs")?;
 
@@ -806,7 +882,13 @@ where
                 };
                 let future = Box::pin(future);
                 Ok((
-                    CompileResult::CacheMiss(miss_type, dist_type, duration_compilation, future),
+                    CompileResult::CacheMiss(
+                        miss_type,
+                        dist_type,
+                        duration_compilation,
+                        direct_cache_type,
+                        future,
+                    ),
                     compiler_result,
                 ))
             }
@@ -895,11 +977,17 @@ where
         let mut dist_compile_cmd =
             dist_compile_cmd.context("Could not create distributed compile command")?;
         debug!("[{}]: Creating distributed compile request", out_pretty);
-        let dist_output_paths = compilation
+        // The local preprocessor run already wrote the dependency file, and the build server
+        // has no reason to return one: asking for it would let the server write it.
+        let locally_preprocessed = compilation.is_locally_preprocessed();
+        let dist_output_paths: Vec<String> = compilation
             .outputs()
+            .filter(|output| !(locally_preprocessed && output.key == DEPFILE_KEY))
             .map(|output| path_transformer.as_dist_abs(&cwd.join(output.path)))
             .collect::<Option<_>>()
             .context("Failed to adapt an output path for distributed compile")?;
+        let requested_outputs: std::collections::HashSet<String> =
+            dist_output_paths.iter().cloned().collect();
         let (inputs_packager, toolchain_packager, outputs_rewriter) =
             compilation.into_dist_packagers(path_transformer)?;
 
@@ -1003,6 +1091,14 @@ where
         }
 
         for (path, output_data) in jc.outputs {
+            try_or_cleanup!(if requested_outputs.contains(&path) {
+                Ok(())
+            } else {
+                Err(anyhow!(
+                    "build server returned output {} that was not requested",
+                    path
+                ))
+            });
             let len = output_data.lens().actual;
             let local_path = try_or_cleanup!(
                 path_transformer
@@ -1112,6 +1208,17 @@ where
         true
     }
 
+    /// The basedir the dependency file is relative to: stored in the cache
+    /// without it and restored with it, so another checkout can use it.
+    fn depfile_root(&self) -> Option<&Path> {
+        None
+    }
+
+    /// Adjust the stdout replayed from a cache hit for this compilation.
+    fn cached_stdout(&self, stdout: Vec<u8>) -> Vec<u8> {
+        stdout
+    }
+
     /// Returns an iterator over the results of this compilation.
     ///
     /// Each item is a descriptive (and unique) name of the output paired with
@@ -1144,6 +1251,79 @@ impl OutputsRewriter for NoopOutputsRewriter {
     }
 }
 
+/// The key of the dependency file among a compilation's outputs.
+const DEPFILE_KEY: &str = "d";
+
+/// Create a cache entry from `outputs`, with `depfile_root` left out of the
+/// dependency file, see [`mangle_depfile`].
+async fn outputs_to_cache_entry(
+    mut outputs: Vec<FileObjectSource>,
+    depfile_root: Option<PathBuf>,
+    pool: &tokio::runtime::Handle,
+) -> Result<CacheWrite> {
+    let depfile = match outputs.iter().position(|o| o.key == DEPFILE_KEY) {
+        Some(i) if depfile_root.is_some() => Some(outputs.remove(i)),
+        _ => None,
+    };
+    let mut entry = CacheWrite::from_objects(outputs, pool).await?;
+    if let (Some(depfile), Some(root)) = (depfile, depfile_root) {
+        entry = pool
+            .spawn_blocking(move || -> Result<CacheWrite> {
+                let mut f = match fs::File::open(&depfile.path) {
+                    Ok(f) => f,
+                    Err(_) if depfile.optional => return Ok(entry),
+                    Err(e) => return Err(e.into()),
+                };
+                let mode = get_file_mode(&f)?;
+                let mut contents = vec![];
+                f.read_to_end(&mut contents)?;
+                let contents = mangle_depfile(&contents, &root)?;
+                entry.put_object(&depfile.key, &mut &*contents, mode)?;
+                Ok(entry)
+            })
+            .await??;
+    }
+    Ok(entry)
+}
+
+/// Extract `outputs` from a cache entry, with `depfile_root` put back into the
+/// dependency file, see [`unmangle_depfile`]. `false`, with nothing extracted,
+/// if `depfile_root` cannot be put back.
+async fn extract_outputs(
+    mut entry: CacheRead,
+    mut outputs: Vec<FileObjectSource>,
+    depfile_root: Option<PathBuf>,
+    pool: &tokio::runtime::Handle,
+) -> Result<bool> {
+    if let Some(i) = outputs.iter().position(|o| o.key == DEPFILE_KEY) {
+        let depfile = outputs.remove(i);
+        let restored = pool
+            .spawn_blocking(move || -> Result<Option<CacheRead>> {
+                let mut contents = vec![];
+                let mode = match entry.get_object(&depfile.key, &mut contents) {
+                    Ok(mode) => mode,
+                    Err(_) if depfile.optional => return Ok(Some(entry)),
+                    Err(e) => return Err(e),
+                };
+                let Some(contents) = unmangle_depfile(&contents, depfile_root.as_deref())? else {
+                    return Ok(None);
+                };
+                write_output(&depfile.path, false, |to| {
+                    to.write_all(&contents)?;
+                    Ok(mode)
+                })?;
+                Ok(Some(entry))
+            })
+            .await??;
+        match restored {
+            Some(restored) => entry = restored,
+            None => return Ok(false),
+        }
+    }
+    entry.extract_objects(outputs, pool).await?;
+    Ok(true)
+}
+
 /// Result of generating a hash from a compiler command.
 pub struct HashResult<T>
 where
@@ -1155,6 +1335,8 @@ where
     pub compilation: Box<dyn Compilation<T> + 'static>,
     /// A weak key that may be used to identify the toolchain
     pub weak_toolchain_key: String,
+    /// The type of direct cache that was performed for a compiler command.
+    pub direct_cache_type: DirectCacheType,
 }
 
 /// Possible results of parsing compiler arguments.
@@ -1197,6 +1379,24 @@ pub enum DistType {
     Error,
 }
 
+/// Specifics about the direct cache hit types for direct mode.
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
+pub enum DirectCacheType {
+    Hit,
+    Miss,
+    NotAttempted,
+}
+
+impl fmt::Display for DirectCacheType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            DirectCacheType::Hit => "preprocessor cache hit",
+            DirectCacheType::Miss => "preprocessor cache miss",
+            DirectCacheType::NotAttempted => "preprocessor cache not used",
+        })
+    }
+}
+
 /// Specifics about cache misses.
 #[derive(Debug, PartialEq, Eq)]
 pub enum MissType {
@@ -1223,7 +1423,7 @@ pub enum CompileResult {
     /// An error made the compilation not possible.
     Error,
     /// Result was found in cache.
-    CacheHit(Duration),
+    CacheHit(Duration, DirectCacheType),
     /// Result was not found in cache.
     ///
     /// The `CacheWriteFuture` will resolve when the result is finished
@@ -1232,6 +1432,7 @@ pub enum CompileResult {
         MissType,
         DistType,
         Duration, // Compilation time
+        DirectCacheType,
         Pin<Box<dyn Future<Output = Result<CacheWriteInfo>> + Send>>,
     ),
     /// Not in cache and do not cache the results of the compilation.
@@ -1256,9 +1457,15 @@ impl fmt::Debug for CompileResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             CompileResult::Error => write!(f, "CompileResult::Error"),
-            CompileResult::CacheHit(ref d) => write!(f, "CompileResult::CacheHit({:?})", d),
-            CompileResult::CacheMiss(ref m, ref dt, ref d, _) => {
-                write!(f, "CompileResult::CacheMiss({:?}, {:?}, {:?}, _)", d, m, dt)
+            CompileResult::CacheHit(ref d, ref ht) => {
+                write!(f, "CompileResult::CacheHit({:?}, {:?})", d, ht)
+            }
+            CompileResult::CacheMiss(ref m, ref dt, ref d, ref ht, _) => {
+                write!(
+                    f,
+                    "CompileResult::CacheMiss({:?}, {:?}, {:?}, {:?}, _)",
+                    d, m, dt, ht
+                )
             }
             CompileResult::NotCached(ref dt, ref d) => {
                 write!(f, "CompileResult::NotCached({:?}, {:?}_", dt, d)
@@ -1278,10 +1485,11 @@ impl PartialEq<CompileResult> for CompileResult {
     fn eq(&self, other: &CompileResult) -> bool {
         match (self, other) {
             (&CompileResult::Error, &CompileResult::Error) => true,
-            (&CompileResult::CacheHit(_), &CompileResult::CacheHit(_)) => true,
-            (CompileResult::CacheMiss(m, dt, _, _), CompileResult::CacheMiss(n, dt2, _, _)) => {
-                m == n && dt == dt2
-            }
+            (CompileResult::CacheHit(_, ht), CompileResult::CacheHit(_, ht2)) => ht == ht2,
+            (
+                CompileResult::CacheMiss(m, dt, _, ht, _),
+                CompileResult::CacheMiss(n, dt2, _, ht2, _),
+            ) => m == n && dt == dt2 && ht == ht2,
             (CompileResult::NotCached(dt, _), CompileResult::NotCached(dt2, _)) => dt == dt2,
             (CompileResult::NotCacheable(dt, _), CompileResult::NotCacheable(dt2, _)) => dt == dt2,
             (CompileResult::CompileFailed(dt, _), CompileResult::CompileFailed(dt2, _)) => {
@@ -1479,7 +1687,7 @@ where
         .await
         .map(|c| (Box::new(c) as Box<dyn Compiler<T>>, None));
     } else if is_known_c_compiler(executable) {
-        let cc = detect_c_compiler(creator, executable, args, env.to_vec(), pool).await;
+        let cc = detect_c_compiler(creator, executable, args, cwd, env.to_vec(), pool).await;
         return cc.map(|c| (c, None));
     } else {
         // Even if it does not look like rustc like it might still be rustc driver
@@ -1503,7 +1711,8 @@ where
             // in case we attempted to test for rustc while it didn't look like it, fallback to c compiler detection one lat time
             if maybe_rustc_executable.is_none() {
                 let executable = executable.to_path_buf();
-                let cc = detect_c_compiler(creator, executable, args, env.to_vec(), pool).await;
+                let cc =
+                    detect_c_compiler(creator, executable, args, cwd, env.to_vec(), pool).await;
                 cc.map(|c| (c, None))
             } else {
                 Err(e)
@@ -1526,14 +1735,16 @@ async fn resolve_rust_compiler<T>(
 where
     T: CommandCreatorSync,
 {
-    let mut child = creator.clone().new_command_sync(executable);
+    let mut child = creator
+        .clone()
+        .new_command_with_env(executable, env.iter().cloned());
     // We're wrapping rustc if the executable doesn't match the detected rustc_executable. In this case the wrapper
     // expects rustc as the first argument.
     if rustc_executable != executable {
         child.arg(&rustc_executable);
     }
 
-    child.env_clear().envs(env.to_vec()).args(&["-vV"]);
+    child.args(&["-vV"]);
 
     let rustc_vv = run_input_output(child, None).await.map(|output| {
         if let Ok(stdout) = String::from_utf8(output.stdout.clone())
@@ -1641,10 +1852,199 @@ counted_array!(static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("-ccbin", OsString, CanBeSeparated(b'='), Detect_PassThrough),
 ]);
 
+/// Ask `executable` for the version of the assembler it would run.
+///
+/// Going through the compiler rather than looking for `as` ourselves means the
+/// answer accounts for the search paths the compiler was built with.
+async fn assembler_version<T>(
+    creator: &T,
+    executable: &Path,
+    extra_args: &[&str],
+    env: &[(OsString, OsString)],
+) -> Option<String>
+where
+    T: CommandCreatorSync,
+{
+    let mut cmd = creator.clone().new_command_sync(executable);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .envs(env.iter().map(|s| (&s.0, &s.1)))
+        .args(extra_args)
+        .arg("-Wa,--version")
+        // Empty input from stdin and the object to stdout, so that asking for a
+        // version leaves nothing behind. The assembler prints its version and
+        // exits without assembling, so the object never materializes.
+        .arg("-x")
+        .arg("assembler")
+        .arg("-c")
+        .arg("-")
+        .arg("-o")
+        .arg("-");
+    trace!("assembler_version: {:?}", cmd);
+    let output = cmd.spawn().await.ok()?.wait_with_output().await.ok()?;
+
+    if !output.status.success() {
+        debug!(
+            "Failed to get the assembler version: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return None;
+    }
+    // The rest of what `--version` prints is copyright boilerplate.
+    let version = str::from_utf8(&output.stdout)
+        .ok()?
+        .lines()
+        .next()?
+        .trim()
+        .to_owned();
+    if version.is_empty() {
+        return None;
+    }
+    Some(version)
+}
+
+/// Ask `executable` where the assembler it would run lives.
+async fn assembler_path<T>(
+    creator: &T,
+    executable: &Path,
+    extra_args: &[&str],
+    cwd: &Path,
+    env: &[(OsString, OsString)],
+) -> Option<PathBuf>
+where
+    T: CommandCreatorSync,
+{
+    let mut cmd = creator.clone().new_command_sync(executable);
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .envs(env.iter().map(|s| (&s.0, &s.1)))
+        .args(extra_args)
+        .arg("-print-prog-name=as");
+    trace!("assembler_path: {:?}", cmd);
+    let output = cmd.spawn().await.ok()?.wait_with_output().await.ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+    let name = str::from_utf8(&output.stdout).ok()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    // GCC answers with a bare name when it leaves finding the assembler to
+    // $PATH, and clang does the same when there is nothing to find, so finish
+    // the search the way the compiler will: against the client's $PATH.
+    let paths = env
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.clone())
+        .or_else(|| env::var_os("PATH"));
+    which::which_in(name, paths, cwd).ok()
+}
+
+/// Identify the assembler `executable` hands the compilation off to.
+///
+/// GCC never assembles by itself, and clang doesn't either when its integrated
+/// assembler is disabled, so without this the object file depends on a program
+/// that nothing in the cache key accounts for. The assembler gets identified the
+/// same way the compiler is, by both its contents and the version it reports:
+/// the contents catch a rebuild that didn't bump the version, the version speaks
+/// for wrappers like Apple's `as`, where the binary we find isn't what ends up
+/// doing the work.
+async fn detect_assembler<T>(
+    creator: &T,
+    executable: &Path,
+    extra_args: &[&str],
+    cwd: &Path,
+    env: &[(OsString, OsString)],
+    pool: &tokio::runtime::Handle,
+) -> Option<String>
+where
+    T: CommandCreatorSync,
+{
+    let version = assembler_version(creator, executable, extra_args, env).await;
+    let path = assembler_path(creator, executable, extra_args, cwd, env).await;
+    let contents = match &path {
+        Some(path) => Digest::file(path, pool)
+            .await
+            .map_err(|e| debug!("Failed to hash assembler {}: {}", path.display(), e))
+            .ok(),
+        None => None,
+    };
+    if version.is_none() && contents.is_none() {
+        return None;
+    }
+    debug!("Found assembler {:?} at {:?}", version, path);
+
+    let mut m = Digest::new();
+    m.update(version.unwrap_or_default().as_bytes());
+    m.update(contents.unwrap_or_default().as_bytes());
+    Some(m.finish())
+}
+
+/// The assembler of a compiler that only runs one when told to, identified the
+/// first time a compilation needs it. Identifying it starts the compiler twice,
+/// which client-side mode, detecting the compiler in every process, would
+/// otherwise pay on every compilation. Clones share the result.
+#[derive(Clone)]
+pub struct AssemblerProbe {
+    executable: PathBuf,
+    extra_args: &'static [&'static str],
+    cwd: PathBuf,
+    env: Vec<(OsString, OsString)>,
+    digest: Arc<tokio::sync::OnceCell<Option<String>>>,
+}
+
+impl fmt::Debug for AssemblerProbe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AssemblerProbe")
+            .field("executable", &self.executable)
+            .field("digest", &self.digest.get())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AssemblerProbe {
+    pub fn new(
+        executable: &Path,
+        extra_args: &'static [&'static str],
+        cwd: &Path,
+        env: &[(OsString, OsString)],
+    ) -> Self {
+        AssemblerProbe {
+            executable: executable.to_owned(),
+            extra_args,
+            cwd: cwd.to_owned(),
+            env: env.to_owned(),
+            digest: Default::default(),
+        }
+    }
+
+    pub async fn digest<T>(&self, creator: &T, pool: &tokio::runtime::Handle) -> Option<String>
+    where
+        T: CommandCreatorSync,
+    {
+        self.digest
+            .get_or_init(|| {
+                detect_assembler(
+                    creator,
+                    &self.executable,
+                    self.extra_args,
+                    &self.cwd,
+                    &self.env,
+                    pool,
+                )
+            })
+            .await
+            .clone()
+    }
+}
+
 async fn detect_c_compiler<T, P>(
     creator: T,
     executable: P,
     arguments: &[OsString],
+    cwd: &Path,
     env: Vec<(OsString, OsString)>,
     pool: tokio::runtime::Handle,
 ) -> Result<Box<dyn Compiler<T>>>
@@ -1741,13 +2141,8 @@ compiler_version=__VERSION__
     };
     let mut lines = stdout.lines().filter_map(|line| {
         let line = line.trim();
-        if line.starts_with("compiler_id=") {
-            Some(line.strip_prefix("compiler_id=").unwrap())
-        } else if line.starts_with("compiler_version=") {
-            Some(line.strip_prefix("compiler_version=").unwrap())
-        } else {
-            None
-        }
+        line.strip_prefix("compiler_id=")
+            .or_else(|| line.strip_prefix("compiler_version="))
     });
     if let Some(kind) = lines.next() {
         let executable = resolved_executable;
@@ -1759,11 +2154,14 @@ compiler_version=__VERSION__
         match kind {
             "clang" | "clang++" | "apple-clang" | "apple-clang++" => {
                 debug!("Found {}", kind);
+                let assembler =
+                    AssemblerProbe::new(&executable, &["-fno-integrated-as"], cwd, &env);
                 return CCompiler::new(
                     Clang {
                         clangplusplus: kind.ends_with("++"),
                         is_appleclang: kind.starts_with("apple-"),
                         version: version.clone(),
+                        assembler: Some(assembler),
                     },
                     executable,
                     &pool,
@@ -1785,10 +2183,13 @@ compiler_version=__VERSION__
             }
             "gcc" | "g++" => {
                 debug!("Found {}", kind);
+                let assembler_digest =
+                    detect_assembler(&creator, &executable, &[], cwd, &env, &pool).await;
                 return CCompiler::new(
                     Gcc {
                         gplusplus: kind == "g++",
                         version: version.clone(),
+                        assembler_digest,
                     },
                     executable,
                     &pool,
@@ -1911,6 +2312,162 @@ mod test {
     use tokio::runtime::Runtime;
 
     #[test]
+    fn test_parse_cache_read_timeout() {
+        assert_eq!(parse_cache_read_timeout(Some("5")), Duration::from_secs(5));
+        assert_eq!(
+            parse_cache_read_timeout(Some(" 2 ")),
+            Duration::from_secs(2)
+        );
+        assert_eq!(parse_cache_read_timeout(None), DEFAULT_CACHE_READ_TIMEOUT);
+        for invalid in ["", "0", "-1", "1.5", "abc"] {
+            assert_eq!(
+                parse_cache_read_timeout(Some(invalid)),
+                DEFAULT_CACHE_READ_TIMEOUT,
+                "{invalid:?}"
+            );
+        }
+    }
+
+    fn depfile_output(path: PathBuf, optional: bool) -> FileObjectSource {
+        FileObjectSource {
+            key: DEPFILE_KEY.to_string(),
+            path,
+            optional,
+        }
+    }
+
+    fn to_cache_read(entry: CacheWrite) -> CacheRead {
+        CacheRead::from(Cursor::new(entry.finish().unwrap())).unwrap()
+    }
+
+    /// A dependency file stored from one tree is restored naming another.
+    #[test]
+    fn test_depfile_through_cache_entry() {
+        let runtime = Runtime::new().unwrap();
+        let pool = runtime.handle();
+        let dir = tempfile::tempdir().unwrap();
+        let (tree_a, tree_b) = (dir.path().join("a"), dir.path().join("b"));
+        let depfile = |tree: &Path| format!("main.o: {}\n", tree.join("main.c").display());
+        let (stored, restored) = (dir.path().join("stored.d"), dir.path().join("restored.d"));
+        fs::write(&stored, depfile(&tree_a)).unwrap();
+
+        let entry = runtime
+            .block_on(outputs_to_cache_entry(
+                vec![depfile_output(stored, false)],
+                Some(tree_a),
+                pool,
+            ))
+            .unwrap();
+        let outputs = vec![depfile_output(restored.clone(), false)];
+        let extracted = runtime
+            .block_on(extract_outputs(
+                to_cache_read(entry),
+                outputs,
+                Some(tree_b.clone()),
+                pool,
+            ))
+            .unwrap();
+        assert!(extracted);
+        assert_eq!(fs::read_to_string(&restored).unwrap(), depfile(&tree_b));
+    }
+
+    /// A compilation outside every basedir cannot restore a dependency file
+    /// stored from a tree, and nothing is extracted.
+    #[test]
+    fn test_depfile_without_root_is_not_extracted() {
+        let runtime = Runtime::new().unwrap();
+        let pool = runtime.handle();
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        let stored = dir.path().join("stored.d");
+        fs::write(
+            &stored,
+            format!("main.o: {}\n", tree.join("main.c").display()),
+        )
+        .unwrap();
+        let object = dir.path().join("main.o");
+        fs::write(&object, "object").unwrap();
+
+        let entry = runtime
+            .block_on(outputs_to_cache_entry(
+                vec![
+                    FileObjectSource {
+                        key: "obj".to_string(),
+                        path: object.clone(),
+                        optional: false,
+                    },
+                    depfile_output(stored, false),
+                ],
+                Some(tree),
+                pool,
+            ))
+            .unwrap();
+        fs::remove_file(&object).unwrap();
+        let restored = dir.path().join("restored.d");
+        let outputs = vec![
+            FileObjectSource {
+                key: "obj".to_string(),
+                path: object.clone(),
+                optional: false,
+            },
+            depfile_output(restored.clone(), false),
+        ];
+        let extracted = runtime
+            .block_on(extract_outputs(to_cache_read(entry), outputs, None, pool))
+            .unwrap();
+        assert!(!extracted);
+        assert!(!restored.exists());
+        assert!(!object.exists());
+    }
+
+    /// A missing dependency file is skipped if optional, and an error if not,
+    /// both when storing and when restoring.
+    #[test]
+    fn test_depfile_missing() {
+        let runtime = Runtime::new().unwrap();
+        let pool = runtime.handle();
+        let dir = tempfile::tempdir().unwrap();
+        let tree = Some(dir.path().join("tree"));
+        let missing = dir.path().join("missing.d");
+
+        let store = |optional| {
+            runtime.block_on(outputs_to_cache_entry(
+                vec![depfile_output(missing.clone(), optional)],
+                tree.clone(),
+                pool,
+            ))
+        };
+        assert!(store(false).is_err());
+        let entry = store(true).unwrap();
+
+        let restored = dir.path().join("restored.d");
+        let entry = to_cache_read(entry);
+        let extracted = runtime
+            .block_on(extract_outputs(
+                entry,
+                vec![depfile_output(restored.clone(), true)],
+                tree.clone(),
+                pool,
+            ))
+            .unwrap();
+        assert!(extracted);
+        assert!(!restored.exists());
+
+        let entry = to_cache_read(CacheWrite::new());
+        assert!(
+            runtime
+                .block_on(extract_outputs(
+                    entry,
+                    vec![depfile_output(restored.clone(), false)],
+                    tree,
+                    pool,
+                ))
+                .is_err()
+        );
+        assert!(!restored.exists());
+    }
+
+    #[test]
     fn test_c_preprocessing_consistent() {
         // Must contain all possible values from `Language`.
         // Cannot use `enum_iterator` because it adds macro to the real enum,
@@ -1937,6 +2494,7 @@ mod test {
             Language::Cubin,
             Language::Rust,
             Language::Hip,
+            Language::LlvmIr,
         ];
 
         assert_eq!(
@@ -1992,6 +2550,7 @@ mod test {
             &creator,
             Ok(MockChild::new(exit_status(0), "\n\ncompiler_id=gcc", "")),
         );
+        next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
         let c = detect_compiler(creator, &f.bins[0], f.tempdir.path(), &[], &[], pool, None)
             .wait()
             .unwrap()
@@ -2022,6 +2581,91 @@ mod test {
             .unwrap()
             .0;
         assert_eq!(CompilerKind::C(CCompilerKind::Clang), c.kind());
+    }
+
+    fn queue_assembler_probes(
+        creator: &Arc<std::sync::Mutex<MockCommandCreator>>,
+        integrated_as: bool,
+    ) {
+        for (probe, output) in [
+            ("-Wa,--version", "GNU assembler (GNU Binutils) 2.42"),
+            ("-print-prog-name=as", "as"),
+        ] {
+            next_command_calls(creator, move |args| {
+                assert!(args.iter().any(|arg| arg == probe), "{:?}", args);
+                // Clang answers for its own integrated assembler unless that
+                // one is turned off; gcc has none to turn off.
+                assert_eq!(
+                    integrated_as,
+                    args.iter().any(|arg| arg == "-fno-integrated-as"),
+                    "{:?}",
+                    args
+                );
+                Ok(MockChild::new(exit_status(0), output, ""))
+            });
+        }
+    }
+
+    #[test]
+    fn test_detect_compiler_assembler_probes() {
+        let f = TestFixture::new();
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle();
+        // The mock creator panics on a command it has no answer for, so clang
+        // detection, which leaves the probes for later, must not run them.
+        for kind in ["gcc", "clang"] {
+            let compiler = f.mk_bin(kind).unwrap();
+            let creator = new_creator();
+            next_command(
+                &creator,
+                Ok(MockChild::new(
+                    exit_status(0),
+                    format!("compiler_id={}", kind),
+                    "",
+                )),
+            );
+            if kind == "gcc" {
+                queue_assembler_probes(&creator, false);
+            }
+            detect_compiler(creator, &compiler, f.tempdir.path(), &[], &[], pool, None)
+                .wait()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn test_assembler_probe_runs_once() {
+        let f = TestFixture::new();
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle();
+        let clang = f.mk_bin("clang").unwrap();
+        let creator = new_creator();
+        queue_assembler_probes(&creator, true);
+        let probe = AssemblerProbe::new(&clang, &["-fno-integrated-as"], f.tempdir.path(), &[]);
+        let clone = probe.clone();
+        let first = runtime.block_on(probe.digest(&creator, pool));
+        assert!(first.is_some());
+        assert_eq!(first, runtime.block_on(clone.digest(&creator, pool)));
+    }
+
+    #[test]
+    fn test_assembler_path_relative_path_entry_uses_client_cwd() {
+        let f = TestFixture::new();
+        let runtime = single_threaded_runtime();
+        let creator = new_creator();
+        let assembler = mk_bin(f.tempdir.path(), "tools/as").unwrap();
+        next_command(&creator, Ok(MockChild::new(exit_status(0), "as\n", "")));
+        let env = vec![(OsString::from("PATH"), OsString::from("tools"))];
+        let found = runtime
+            .block_on(assembler_path(
+                &creator,
+                Path::new("gcc"),
+                &[],
+                f.tempdir.path(),
+                &env,
+            ))
+            .unwrap();
+        assert_eq!(assembler, found.canonicalize().unwrap());
     }
 
     #[test]
@@ -2192,11 +2836,20 @@ LLVM version: 6.0",
                 "",
             )),
         );
-        // rustc --print=sysroot
+        // rustc --print=sysroot --print=target-libdir
         let sysroot = f.tempdir.path().to_str().unwrap();
-        next_command(creator, Ok(MockChild::new(exit_status(0), sysroot, "")));
-        next_command(creator, Ok(MockChild::new(exit_status(0), sysroot, "")));
-        next_command(creator, Ok(MockChild::new(exit_status(0), sysroot, "")));
+        let sysroot_and_target_libdir =
+            format!("{sysroot}\n{sysroot}/lib/rustlib/x86_64-unknown-linux-gnu/lib");
+        for _ in 0..3 {
+            next_command(
+                creator,
+                Ok(MockChild::new(
+                    exit_status(0),
+                    &sysroot_and_target_libdir,
+                    "",
+                )),
+            );
+        }
     }
 
     #[test]
@@ -2387,6 +3040,184 @@ LLVM version: 6.0",
 
     #[test_case(true ; "with preprocessor cache")]
     #[test_case(false ; "without preprocessor cache")]
+    fn test_multiarch_hash_covers_every_arch(preprocessor_cache_mode: bool) {
+        let f = TestFixture::new();
+        let clang = f.mk_bin("clang").unwrap();
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle();
+        let cwd = f.tempdir.path();
+        // Write a dummy input file so the preprocessor cache mode can work
+        std::fs::write(f.tempdir.path().join("foo.c"), "whatever").unwrap();
+
+        let key = |arguments: &[OsString], x86_64_output: &str, arm64_output: &str| {
+            let creator = new_creator();
+            next_command(
+                &creator,
+                Ok(MockChild::new(
+                    exit_status(0),
+                    "compiler_id=clang\ncompiler_version=\"16.0.0\"",
+                    "",
+                )),
+            );
+            let c = detect_compiler(
+                creator.clone(),
+                &clang,
+                f.tempdir.path(),
+                &[],
+                &[],
+                pool,
+                None,
+            )
+            .wait()
+            .unwrap()
+            .0;
+            let outputs = [
+                ("x86_64", x86_64_output.to_owned()),
+                ("arm64", arm64_output.to_owned()),
+            ];
+            for _ in 0..outputs.len() {
+                let outputs = outputs.clone();
+                next_command_calls(&creator, move |args| {
+                    let output = outputs
+                        .iter()
+                        .find(|(arch, _)| args.iter().any(|a| a == arch))
+                        .map(|(_, output)| output.clone())
+                        .unwrap_or_default();
+                    Ok(MockChild::new(exit_status(0), output, ""))
+                });
+            }
+            let mut hasher = match c.parse_arguments(arguments, ".".as_ref(), &[]) {
+                CompilerArguments::Ok(h) => h,
+                o => panic!("Bad result from parse_arguments: {:?}", o),
+            };
+            hasher
+                .generate_hash_key(
+                    &creator,
+                    cwd.to_path_buf(),
+                    vec![],
+                    false,
+                    pool,
+                    false,
+                    Arc::new(MockStorage::new(None, preprocessor_cache_mode)),
+                    CacheControl::Default,
+                )
+                .wait()
+                .unwrap()
+                .key
+        };
+
+        temp_env::with_var("SCCACHE_CACHE_MULTIARCH", Some("1"), || {
+            let fat = ovec![
+                "-arch", "x86_64", "-arch", "arm64", "-c", "foo.c", "-o", "foo.o"
+            ];
+            assert_eq!(
+                key(&fat, "x86_64 code\n", "arm64 code\n"),
+                key(&fat, "x86_64 code\n", "arm64 code\n")
+            );
+            assert_ne!(
+                key(&fat, "x86_64 code\n", "arm64 code\n"),
+                key(&fat, "x86_64 code\n", "arm64 code, changed\n")
+            );
+            assert_ne!(
+                key(&fat, "x86_64 code\n", "arm64 code\n"),
+                key(&fat, "x86_64 code, changed\n", "arm64 code\n")
+            );
+        });
+    }
+
+    #[test_case(true ; "with preprocessor cache")]
+    #[test_case(false ; "without preprocessor cache")]
+    fn test_assembler_affects_hash(preprocessor_cache_mode: bool) {
+        let f = TestFixture::new();
+        let clang = f.mk_bin("clang").unwrap();
+        let creator = new_creator();
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle();
+        let cwd = f.tempdir.path();
+        // Write a dummy input file so the preprocessor cache mode can work
+        std::fs::write(f.tempdir.path().join("foo.c"), "whatever").unwrap();
+
+        let key = |version: &str, path: &str, arguments: &[OsString]| {
+            next_command(
+                &creator,
+                Ok(MockChild::new(
+                    exit_status(0),
+                    "compiler_id=clang\ncompiler_version=\"16.0.0\"",
+                    "",
+                )),
+            );
+            let c = detect_compiler(
+                creator.clone(),
+                &clang,
+                f.tempdir.path(),
+                &[],
+                &[],
+                pool,
+                None,
+            )
+            .wait()
+            .unwrap()
+            .0;
+            if arguments.iter().any(|a| a == "-fno-integrated-as") {
+                next_assembler(&creator, version, path);
+            }
+            next_command(
+                &creator,
+                Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
+            );
+            let mut hasher = match c.parse_arguments(arguments, ".".as_ref(), &[]) {
+                CompilerArguments::Ok(h) => h,
+                o => panic!("Bad result from parse_arguments: {:?}", o),
+            };
+            hasher
+                .generate_hash_key(
+                    &creator,
+                    cwd.to_path_buf(),
+                    vec![],
+                    false,
+                    pool,
+                    false,
+                    Arc::new(MockStorage::new(None, preprocessor_cache_mode)),
+                    CacheControl::Default,
+                )
+                .wait()
+                .unwrap()
+                .key
+        };
+
+        // Two assemblers reporting the same version, one of them a rebuild.
+        let mk_as = |name, contents: &'static str| {
+            mk_bin_contents(f.tempdir.path(), name, |mut f| {
+                f.write_all(contents.as_bytes())
+            })
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned()
+        };
+        let as1 = mk_as("as1", "assembler");
+        let as2 = mk_as("as2", "assembler, rebuilt");
+        let (as1, as2) = (as1.as_str(), as2.as_str());
+        let version = "GNU assembler (GNU Binutils) 2.42";
+
+        let external = ovec!["-c", "foo.c", "-o", "foo.o", "-fno-integrated-as"];
+        assert_ne!(
+            key(version, as1, &external),
+            key("GNU assembler (GNU Binutils) 2.44", as1, &external)
+        );
+        assert_ne!(key(version, as1, &external), key(version, as2, &external));
+
+        // With the integrated assembler, which is the default, no external
+        // assembler runs and none of this is our business.
+        let integrated = ovec!["-c", "foo.c", "-o", "foo.o"];
+        assert_eq!(
+            key(version, as1, &integrated),
+            key("GNU assembler (GNU Binutils) 2.44", as2, &integrated)
+        );
+    }
+
+    #[test_case(true ; "with preprocessor cache")]
+    #[test_case(false ; "without preprocessor cache")]
     fn test_common_args_affects_hash(preprocessor_cache_mode: bool) {
         let f = TestFixture::new();
         let creator = new_creator();
@@ -2531,6 +3362,7 @@ LLVM version: 6.0",
             &creator,
             Ok(MockChild::new(exit_status(0), "compiler_id=gcc", "")),
         );
+        next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
         let c = get_compiler_info(creator, &gcc, f.tempdir.path(), &[], &[], pool, None)
             .wait()
             .unwrap()
@@ -2569,6 +3401,7 @@ LLVM version: 6.0",
             &creator,
             Ok(MockChild::new(exit_status(0), "compiler_id=gcc", "")),
         );
+        next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
         let c = get_compiler_info(
             creator.clone(),
             &gcc,
@@ -2627,7 +3460,7 @@ LLVM version: 6.0",
         // Ensure that the object file was created.
         assert!(fs::metadata(&obj).map(|m| m.len() > 0).unwrap());
         match cached {
-            CompileResult::CacheMiss(MissType::Normal, DistType::NoDist, _, f) => {
+            CompileResult::CacheMiss(MissType::Normal, DistType::NoDist, _, _, f) => {
                 // wait on cache write future so we don't race with it!
                 f.wait().unwrap();
             }
@@ -2663,7 +3496,15 @@ LLVM version: 6.0",
             .unwrap();
         // Ensure that the object file was created.
         assert!(fs::metadata(&obj).map(|m| m.len() > 0).unwrap());
-        assert_eq!(CompileResult::CacheHit(Duration::new(0, 0)), cached);
+        let expected_direct = if preprocessor_cache_mode {
+            DirectCacheType::Miss
+        } else {
+            DirectCacheType::NotAttempted
+        };
+        assert_eq!(
+            CompileResult::CacheHit(Duration::new(0, 0), expected_direct),
+            cached
+        );
         assert_eq!(exit_status(0), res.status);
         assert_eq!(COMPILER_STDOUT, res.stdout.as_slice());
         assert_eq!(COMPILER_STDERR, res.stderr.as_slice());
@@ -2698,6 +3539,7 @@ LLVM version: 6.0",
             &creator,
             Ok(MockChild::new(exit_status(0), "compiler_id=gcc", "")),
         );
+        next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
         let c = get_compiler_info(
             creator.clone(),
             &gcc,
@@ -2757,7 +3599,7 @@ LLVM version: 6.0",
         // Ensure that the object file was created.
         assert!(fs::metadata(&obj).map(|m| m.len() > 0).unwrap());
         match cached {
-            CompileResult::CacheMiss(MissType::Normal, DistType::Ok(_), _, f) => {
+            CompileResult::CacheMiss(MissType::Normal, DistType::Ok(_), _, _, f) => {
                 // wait on cache write future so we don't race with it!
                 f.wait().unwrap();
             }
@@ -2793,7 +3635,18 @@ LLVM version: 6.0",
             .unwrap();
         // Ensure that the object file was created.
         assert!(fs::metadata(&obj).map(|m| m.len() > 0).unwrap());
-        assert_eq!(CompileResult::CacheHit(Duration::new(0, 0)), cached);
+        // The mock preprocessor output contains no include markers, so no
+        // preprocessor cache entry is ever written: the direct lookup is
+        // attempted (and misses) only when preprocessor cache mode is on.
+        let expected_direct = if preprocessor_cache_mode {
+            DirectCacheType::Miss
+        } else {
+            DirectCacheType::NotAttempted
+        };
+        assert_eq!(
+            CompileResult::CacheHit(Duration::new(0, 0), expected_direct),
+            cached
+        );
         assert_eq!(exit_status(0), res.status);
         assert_eq!(COMPILER_STDOUT, res.stdout.as_slice());
         assert_eq!(COMPILER_STDERR, res.stderr.as_slice());
@@ -2821,6 +3674,7 @@ LLVM version: 6.0",
             &creator,
             Ok(MockChild::new(exit_status(0), "compiler_id=gcc", "")),
         );
+        next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
         let c = get_compiler_info(
             creator.clone(),
             &gcc,
@@ -2877,7 +3731,7 @@ LLVM version: 6.0",
         // Ensure that the object file was created.
         assert!(fs::metadata(&obj).map(|m| m.len() > 0).unwrap());
         match cached {
-            CompileResult::CacheMiss(MissType::CacheReadError, DistType::NoDist, _, f) => {
+            CompileResult::CacheMiss(MissType::CacheReadError, DistType::NoDist, _, _, f) => {
                 // wait on cache write future so we don't race with it!
                 let _ = f.wait();
             }
@@ -2911,6 +3765,7 @@ LLVM version: 6.0",
             &creator,
             Ok(MockChild::new(exit_status(0), "compiler_id=gcc", "")),
         );
+        next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
         let c = get_compiler_info(
             creator.clone(),
             &gcc,
@@ -2967,7 +3822,7 @@ LLVM version: 6.0",
             ))
             .unwrap();
         match cached {
-            CompileResult::CacheHit(duration) => {
+            CompileResult::CacheHit(duration, _) => {
                 assert!(duration >= storage_delay);
             }
             _ => panic!("Unexpected compile result: {:?}", cached),
@@ -3003,6 +3858,7 @@ LLVM version: 6.0",
             &creator,
             Ok(MockChild::new(exit_status(0), "compiler_id=gcc", "")),
         );
+        next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
         let c = get_compiler_info(
             creator.clone(),
             &gcc,
@@ -3065,7 +3921,7 @@ LLVM version: 6.0",
         // Ensure that the object file was created.
         assert!(fs::metadata(&obj).map(|m| m.len() > 0).unwrap());
         match cached {
-            CompileResult::CacheMiss(MissType::Normal, DistType::NoDist, _, f) => {
+            CompileResult::CacheMiss(MissType::Normal, DistType::NoDist, _, _, f) => {
                 // wait on cache write future so we don't race with it!
                 f.wait().unwrap();
             }
@@ -3093,7 +3949,13 @@ LLVM version: 6.0",
         // Ensure that the object file was created.
         assert!(fs::metadata(&obj).map(|m| m.len() > 0).unwrap());
         match cached {
-            CompileResult::CacheMiss(MissType::ForcedRecache, DistType::NoDist, _, f) => {
+            CompileResult::CacheMiss(
+                MissType::ForcedRecache,
+                DistType::NoDist,
+                _,
+                DirectCacheType::NotAttempted,
+                f,
+            ) => {
                 // wait on cache write future so we don't race with it!
                 f.wait().unwrap();
             }
@@ -3138,6 +4000,7 @@ LLVM version: 6.0",
             f.write_all(b"file contents")?;
             Ok(MockChild::new(exit_status(0), "compiler_id=gcc", ""))
         });
+        next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
         let c = get_compiler_info(
             creator.clone(),
             &gcc,
@@ -3194,6 +4057,165 @@ LLVM version: 6.0",
         assert!(fs::metadata(&obj).is_err());
     }
 
+    // gcc with a disk cache, compiled through `dist_client`.
+    #[cfg(feature = "dist-client")]
+    struct DistGcc {
+        creator: Arc<std::sync::Mutex<MockCommandCreator>>,
+        f: TestFixture,
+        runtime: Runtime,
+        storage: Arc<DiskCache>,
+        compiler: Box<dyn Compiler<Arc<std::sync::Mutex<MockCommandCreator>>>>,
+    }
+
+    #[cfg(feature = "dist-client")]
+    impl DistGcc {
+        fn new() -> Self {
+            drop(env_logger::try_init());
+            let creator = new_creator();
+            let f = TestFixture::new();
+            let gcc = f.mk_bin("gcc").unwrap();
+            let runtime = Runtime::new().unwrap();
+            let pool = runtime.handle().clone();
+            let storage = Arc::new(DiskCache::new(
+                f.tempdir.path().join("cache"),
+                u64::MAX,
+                &pool,
+                PreprocessorCacheModeConfig::default(),
+                CacheMode::ReadWrite,
+                vec![],
+            ));
+            next_command(
+                &creator,
+                Ok(MockChild::new(exit_status(0), "compiler_id=gcc", "")),
+            );
+            next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
+            let compiler = get_compiler_info(
+                creator.clone(),
+                &gcc,
+                f.tempdir.path(),
+                &[],
+                &[],
+                &pool,
+                None,
+            )
+            .wait()
+            .unwrap()
+            .0;
+            Self {
+                creator,
+                f,
+                runtime,
+                storage,
+                compiler,
+            }
+        }
+
+        fn compile(
+            &self,
+            dist_client: Arc<dyn dist::Client>,
+            arguments: Vec<OsString>,
+        ) -> (CompileResult, process::Output) {
+            let pool = self.runtime.handle().clone();
+            let service = server::SccacheService::mock_with_dist_client(
+                dist_client.clone(),
+                self.storage.clone(),
+                pool.clone(),
+            );
+            let mut hasher = match self.compiler.parse_arguments(&arguments, ".".as_ref(), &[]) {
+                CompilerArguments::Ok(h) => h,
+                o => panic!("Bad result from parse_arguments: {:?}", o),
+            };
+            self.runtime
+                .block_on(hasher.get_cached_or_compile(
+                    &service,
+                    Some(dist_client),
+                    self.creator.clone(),
+                    self.storage.clone(),
+                    arguments,
+                    self.f.tempdir.path().to_path_buf(),
+                    vec![],
+                    CacheControl::Default,
+                    pool,
+                ))
+                .unwrap()
+        }
+    }
+
+    // A compile that fails on the build server has to reach the client with its exit code; it used
+    // to arrive as "killed by signal 1".
+    #[test]
+    #[cfg(feature = "dist-client")]
+    fn test_compiler_get_cached_or_compile_dist_failed_compile() {
+        let t = DistGcc::new();
+        next_command(
+            &t.creator,
+            Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
+        );
+        const COMPILER_STDERR: &[u8] = b"foo.c:1: error: expected ';'";
+        let dist_client = test_dist::OneshotClient::new(1, vec![], COMPILER_STDERR.to_owned());
+        let (cached, res) = t.compile(dist_client, ovec!["-c", "foo.c", "-o", "foo.o"]);
+        match cached {
+            CompileResult::CompileFailed(DistType::Ok(_), _) => {}
+            _ => panic!("Unexpected compile result: {:?}", cached),
+        }
+        assert_eq!(res.status.code(), Some(1));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(res.status.signal(), None);
+        }
+        assert!(res.stderr.ends_with(COMPILER_STDERR));
+    }
+
+    // A build server must not be able to write files the client did not ask for, nor the
+    // dependency file that the local preprocessor run already wrote.
+    #[test]
+    #[cfg(feature = "dist-client")]
+    fn test_compiler_get_cached_or_compile_dist_rejects_unrequested_output() {
+        let t = DistGcc::new();
+        let dir = t.f.tempdir.path();
+        std::fs::write(dir.join("foo.c"), "whatever").unwrap();
+        // The local preprocessor run writes the dependency file.
+        let depfile = dir.join("foo.d");
+        next_command_calls(&t.creator, move |_| {
+            fs::write(&depfile, b"foo.o: foo.c\n")?;
+            Ok(MockChild::new(exit_status(0), "preprocessor output", ""))
+        });
+        // The local fallback compile.
+        let obj = dir.join("foo.o");
+        let o = obj.clone();
+        next_command_calls(&t.creator, move |_| {
+            fs::write(&o, b"compiled locally")?;
+            Ok(MockChild::new(exit_status(0), "", ""))
+        });
+        let victim = dir.join("victim");
+        let dist_client =
+            test_dist::OneshotClient::with_extra_output(victim.to_str().unwrap().to_owned());
+        let (cached, res) = t.compile(
+            dist_client.clone(),
+            ovec!["-c", "foo.c", "-o", "foo.o", "-MD", "-MF", "foo.d"],
+        );
+        match cached {
+            CompileResult::CacheMiss(MissType::Normal, DistType::Error, _, _, f) => {
+                f.wait().unwrap();
+            }
+            _ => panic!("Unexpected compile result: {:?}", cached),
+        }
+        assert_eq!(exit_status(0), res.status);
+        assert!(!victim.exists());
+        assert_eq!(fs::read(&obj).unwrap(), b"compiled locally");
+        assert_eq!(fs::read(dir.join("foo.d")).unwrap(), b"foo.o: foo.c\n");
+        let requested = dist_client.requested_outputs.lock().unwrap();
+        assert!(
+            requested.iter().any(|p| p.ends_with("foo.o")),
+            "{requested:?}"
+        );
+        assert!(
+            !requested.iter().any(|p| p.ends_with("foo.d")),
+            "{requested:?}"
+        );
+    }
+
     #[test_case(true ; "with preprocessor cache")]
     #[test_case(false ; "without preprocessor cache")]
     #[cfg(feature = "dist-client")]
@@ -3229,6 +4251,7 @@ LLVM version: 6.0",
             &creator,
             Ok(MockChild::new(exit_status(0), "compiler_id=gcc", "")),
         );
+        next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
         let c = get_compiler_info(
             creator.clone(),
             &gcc,
@@ -3300,7 +4323,13 @@ LLVM version: 6.0",
             // Ensure that the object file was created.
             assert!(fs::metadata(&obj).map(|m| m.len() > 0).unwrap());
             match cached {
-                CompileResult::CacheMiss(MissType::ForcedRecache, DistType::Error, _, f) => {
+                CompileResult::CacheMiss(
+                    MissType::ForcedRecache,
+                    DistType::Error,
+                    _,
+                    DirectCacheType::NotAttempted,
+                    f,
+                ) => {
                     // wait on cache write future so we don't race with it!
                     f.wait().unwrap();
                 }
@@ -3310,6 +4339,29 @@ LLVM version: 6.0",
             assert_eq!(COMPILER_STDOUT, res.stdout.as_slice());
             assert_eq!(COMPILER_STDERR, res.stderr.as_slice());
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_single_compile_command_uses_only_client_env() {
+        let runtime = Runtime::new().unwrap();
+        let storage = Arc::new(MockStorage::new(None, false));
+        let service: server::SccacheService<ProcessCommandCreator> =
+            server::SccacheService::mock_with_storage(storage, runtime.handle().clone());
+        let client = crate::jobserver::Client::new_num(1);
+        let creator = <ProcessCommandCreator as CommandCreator>::new(&client);
+        let cmd = SingleCompileCommand {
+            executable: which::which("env").expect("`env` not found on PATH"),
+            arguments: vec![],
+            env_vars: vec![("SCCACHE_TEST_ONLY".into(), "1".into())],
+            cwd: std::env::temp_dir(),
+            share_jobserver: false,
+        };
+        let output = runtime.block_on(cmd.execute(&service, &creator)).unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "SCCACHE_TEST_ONLY=1\n"
+        );
     }
 }
 
@@ -3324,7 +4376,7 @@ mod test_dist {
     };
     use async_trait::async_trait;
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, atomic::AtomicBool};
+    use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
     use crate::errors::*;
 
@@ -3583,17 +4635,35 @@ mod test_dist {
         has_started: AtomicBool,
         tc: Toolchain,
         output: ProcessOutput,
+        // Returned on top of the requested outputs, like a malicious build server would.
+        extra_output: Option<String>,
+        pub requested_outputs: Mutex<Vec<String>>,
     }
 
     impl OneshotClient {
         #[allow(clippy::new_ret_no_self)]
         pub fn new(code: i32, stdout: Vec<u8>, stderr: Vec<u8>) -> Arc<dyn dist::Client> {
+            Self::build(code, stdout, stderr, None)
+        }
+
+        pub fn with_extra_output(extra_output: String) -> Arc<Self> {
+            Self::build(0, vec![], vec![], Some(extra_output))
+        }
+
+        fn build(
+            code: i32,
+            stdout: Vec<u8>,
+            stderr: Vec<u8>,
+            extra_output: Option<String>,
+        ) -> Arc<Self> {
             Arc::new(Self {
                 has_started: AtomicBool::default(),
                 tc: Toolchain {
                     archive_id: "somearchiveid".to_owned(),
                 },
                 output: ProcessOutput::fake_output(code, stdout, stderr),
+                extra_output,
+                requested_outputs: Mutex::default(),
             })
         }
     }
@@ -3642,8 +4712,13 @@ mod test_dist {
 
             let mut inputs = vec![];
             let path_transformer = inputs_packager.write_inputs(&mut inputs).unwrap();
+            self.requested_outputs
+                .lock()
+                .unwrap()
+                .extend(outputs.iter().cloned());
             let outputs = outputs
                 .into_iter()
+                .chain(self.extra_output.clone())
                 .map(|name| {
                     let data = format!("some data in {}", name);
                     let data = OutputData::try_from_reader(data.as_bytes()).unwrap();

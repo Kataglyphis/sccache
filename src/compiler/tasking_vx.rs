@@ -33,7 +33,7 @@ use futures::TryFutureExt;
 use log::Level::Trace;
 use std::{
     collections::HashMap,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process,
 };
@@ -148,7 +148,7 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     flag!("-E", TooHardFlag),
     take_arg!("-H", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
     take_arg!("-I", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
-    take_arg!("-L", OsString, CanBeSeparated, PassThrough),
+    take_arg!("-L", OsString, Concatenated, PassThrough),
     take_arg!("-U", OsString, CanBeSeparated, PreprocessorArgument),
     flag!("-V", NotCompilationFlag),
     flag!("-c", DoCompilation),
@@ -156,6 +156,20 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     flag!("-n", TooHardFlag),
     take_arg!("-o", PathBuf, Separated, Output),
 ]);
+
+/// TASKING accepts any unique prefix of a long option, so an unknown `--`
+/// flag that is a proper prefix of a table entry is a real option we would
+/// otherwise hash as text (e.g. `--option=file` for `--option-file`).
+fn is_abbreviated_long_option(flag: &OsStr) -> bool {
+    let bytes = flag.as_encoded_bytes();
+    let name = bytes.split(|&b| b == b'=').next().unwrap_or(bytes);
+    name.len() > 2
+        && name.starts_with(b"--")
+        && ARGS.iter().any(|info| {
+            let long = info.flag_str().as_bytes();
+            long.len() > name.len() && long.starts_with(name)
+        })
+}
 
 /// Parse `arguments`, determining whether it is supported.
 ///
@@ -205,7 +219,11 @@ where
                     }
                     input_arg = Some(val.clone());
                 }
-                Argument::UnknownFlag(_) => {}
+                Argument::UnknownFlag(ref flag) => {
+                    if is_abbreviated_long_option(flag) {
+                        cannot_cache!("abbreviated long option");
+                    }
+                }
                 _ => unreachable!(),
             },
         }
@@ -289,7 +307,9 @@ where
         unhashed_args: vec![],
         extra_dist_files: vec![],
         extra_hash_files: vec![],
+        uses_external_assembler: false,
         msvc_show_includes: false,
+        msvc_explicit_language: false,
         profile_generate: false,
         color_mode: ColorMode::Auto,
         suppress_rewrite_includes_only: false,
@@ -309,14 +329,14 @@ async fn preprocess<T>(
 where
     T: CommandCreatorSync,
 {
-    let mut preprocess = creator.clone().new_command_sync(executable);
+    let mut preprocess = creator
+        .clone()
+        .new_command_with_env(executable, env_vars.iter().cloned());
     preprocess
         .arg("-E")
         .arg(&parsed_args.input)
         .args(&parsed_args.preprocessor_args)
         .args(&parsed_args.common_args)
-        .env_clear()
-        .envs(env_vars.to_vec())
         .current_dir(cwd);
 
     if log_enabled!(Trace) {
@@ -337,7 +357,9 @@ where
     // you can specify a target name which overrules the default target name.
 
     if let Some(ref depfile) = parsed_args.depfile {
-        let mut generate_depfile = creator.clone().new_command_sync(executable);
+        let mut generate_depfile = creator
+            .clone()
+            .new_command_with_env(executable, env_vars.iter().cloned());
         generate_depfile
             .arg("-Em")
             .arg("-o")
@@ -345,8 +367,6 @@ where
             .arg(&parsed_args.input)
             .args(&parsed_args.preprocessor_args)
             .args(&parsed_args.common_args)
-            .env_clear()
-            .envs(env_vars.to_vec())
             .current_dir(cwd);
 
         if log_enabled!(Trace) {
@@ -391,6 +411,7 @@ fn generate_compile_commands(
         arguments,
         env_vars: env_vars.to_owned(),
         cwd: cwd.to_owned(),
+        share_jobserver: false,
     };
 
     Ok((command, None, Cacheable::Yes))
@@ -588,6 +609,32 @@ mod test {
     }
 
     #[test]
+    fn test_parse_arguments_bare_library_path_flag_takes_no_value() {
+        // A bare `-L` is --ignore-default-library-path; the next word is a separate option.
+        let args = stringvec!["-c", "foo.c", "-L", "-DFOO", "-o", "foo.o"];
+        let ParsedArguments {
+            preprocessor_args,
+            common_args,
+            ..
+        } = match parse_arguments_(args) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_eq!(ovec!["-DFOO"], preprocessor_args);
+        assert_eq!(ovec!["-L"], common_args);
+    }
+
+    #[test]
+    fn test_parse_arguments_library_path_value_is_concatenated() {
+        let args = stringvec!["-c", "foo.c", "-Ldir", "-o", "foo.o"];
+        let parsed = match parse_arguments_(args) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_eq!(ovec!["-Ldir"], parsed.common_args);
+    }
+
+    #[test]
     fn test_parse_arguments_explicit_dep_target() {
         let args = stringvec!["-c", "foo.c", "--dep-file=depfile", "-fabc", "-o", "foo.o"];
         let ParsedArguments {
@@ -685,6 +732,28 @@ mod test {
     }
 
     #[test]
+    fn test_parse_abbreviated_long_option_is_cannot_cache() {
+        assert_eq!(
+            CompilerArguments::CannotCache("abbreviated long option", None),
+            parse_arguments_(stringvec!["--option=cc_options.txt", "-c", "foo.c"])
+        );
+        assert_eq!(
+            CompilerArguments::CannotCache("abbreviated long option", None),
+            parse_arguments_(stringvec!["--dry", "-c", "foo.c"])
+        );
+        // The full name is still refused by its own table entry.
+        assert_eq!(
+            CompilerArguments::CannotCache("--option-file", None),
+            parse_arguments_(stringvec!["--option-file=cc_options.txt", "-c", "foo.c"])
+        );
+        // An unknown long option that is no prefix of any table entry is still cached.
+        assert!(matches!(
+            parse_arguments_(stringvec!["--foo=bar", "-c", "foo.c"]),
+            CompilerArguments::Ok(_)
+        ));
+    }
+
+    #[test]
     fn test_parse_dry_run() {
         assert_eq!(
             CompilerArguments::CannotCache("--dry-run", None),
@@ -723,7 +792,9 @@ mod test {
             unhashed_args: vec![],
             extra_dist_files: vec![],
             extra_hash_files: vec![],
+            uses_external_assembler: false,
             msvc_show_includes: false,
+            msvc_explicit_language: false,
             profile_generate: false,
             color_mode: ColorMode::Auto,
             suppress_rewrite_includes_only: false,
@@ -777,7 +848,9 @@ mod test {
             unhashed_args: ovec!["--threads", "2"],
             extra_dist_files: vec![],
             extra_hash_files: vec![],
+            uses_external_assembler: false,
             msvc_show_includes: false,
+            msvc_explicit_language: false,
             profile_generate: false,
             color_mode: ColorMode::Auto,
             suppress_rewrite_includes_only: false,

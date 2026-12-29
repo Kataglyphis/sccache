@@ -3,6 +3,20 @@
 export UID := $(shell id -u)
 export GID := $(shell id -g)
 
+# Rootless podman maps the container's UID to a subuid on the host, so files
+# written into bind mounts come back owned by that subuid rather than by us.
+# keep-id makes the mapping an identity for our own UID. Docker needs neither.
+IS_PODMAN := $(shell docker --version 2>/dev/null | grep -qi podman && echo 1)
+ifdef IS_PODMAN
+# Compose services run as $(UID) in-container; keep-id maps that to the same
+# host UID. The root-running build containers below need no mapping, because
+# rootless podman already maps container root to us -- and so must not chown.
+export COMPOSE_USERNS_MODE := keep-id
+CHOWN_BACK := true
+else
+CHOWN_BACK := chown -R $(UID):$(GID)
+endif
+
 PROJECT_ROOT := $(shell git rev-parse --show-toplevel)
 SCCACHE_BIN := $(PROJECT_ROOT)/target/debug/sccache
 
@@ -31,7 +45,7 @@ endgroup =
 endif
 
 BACKENDS := redis redis-deprecated memcached memcached-deprecated s3 azblob webdav basedirs multilevel multilevel-chain
-TOOLS := gcc clang cmake cmake-modules cmake-modules-v4 autotools coverage zstd
+TOOLS := gcc clang cmake cmake-modules cmake-modules-v4 autotools coverage zstd file-prefix-map thinlto
 
 # Map backends to their compose profiles
 PROFILES_autotools := autotools
@@ -42,6 +56,7 @@ PROFILES_cmake := cmake
 PROFILES_cmake-modules := cmake-modules
 PROFILES_cmake-modules-v4 := cmake-modules-v4
 PROFILES_coverage := coverage
+PROFILES_file-prefix-map := file-prefix-map
 PROFILES_gcc := gcc
 PROFILES_memcached := memcached
 PROFILES_memcached-deprecated := memcached
@@ -50,26 +65,29 @@ PROFILES_multilevel-chain := multilevel-chain redis memcached s3
 PROFILES_redis := redis
 PROFILES_redis-deprecated := redis
 PROFILES_s3 := s3
+PROFILES_thinlto := thinlto
 PROFILES_webdav := webdav
 PROFILES_zstd := zstd
 
 # Map backends to their services
 SERVICES_autotools :=
 SERVICES_azblob := azurite azurite-setup
-SERVICES_basedirs := redis memcached minio minio-setup azurite azurite-setup webdav
+SERVICES_basedirs := redis memcached silo silo-setup azurite azurite-setup webdav
 SERVICES_clang :=
 SERVICES_cmake :=
 SERVICES_cmake-modules :=
 SERVICES_cmake-modules-v4 :=
 SERVICES_coverage :=
+SERVICES_file-prefix-map :=
 SERVICES_gcc :=
 SERVICES_memcached := memcached
 SERVICES_memcached-deprecated := memcached
-SERVICES_multilevel := redis memcached minio minio-setup azurite azurite-setup webdav
-SERVICES_multilevel-chain := redis memcached minio minio-setup
+SERVICES_multilevel := redis memcached silo silo-setup azurite azurite-setup webdav
+SERVICES_multilevel-chain := redis memcached silo silo-setup
 SERVICES_redis := redis
 SERVICES_redis-deprecated := redis
-SERVICES_s3 := minio minio-setup
+SERVICES_s3 := silo silo-setup
+SERVICES_thinlto :=
 SERVICES_webdav := webdav
 SERVICES_zstd :=
 
@@ -84,7 +102,7 @@ help:
 	@echo "  make test-redis-deprecated   Run Redis (deprecated) test"
 	@echo "  make test-memcached          Run Memcached (new endpoint) test"
 	@echo "  make test-memcached-deprecated Run Memcached (deprecated) test"
-	@echo "  make test-s3                 Run S3/MinIO test"
+	@echo "  make test-s3                 Run S3/Silo test"
 	@echo "  make test-azblob             Run Azure Blob Storage test"
 	@echo "  make test-webdav             Run WebDAV test"
 	@echo ""
@@ -97,11 +115,13 @@ help:
 	@echo "  make test-cmake-modules      Run CMake C++20 modules test"
 	@echo "  make test-cmake-modules-v4   Run CMake 4.x C++20 modules test"
 	@echo "  make test-autotools          Run Autotools integration test"
+	@echo "  make test-thinlto            Run ThinLTO backend jobs (lld DTLTO) test"
 	@echo ""
 	@echo "Advanced Tests:"
 	@echo "  make test-coverage           Run Rust coverage instrumentation test"
 	@echo "  make test-zstd               Run ZSTD compression levels test"
 	@echo "  make test-basedirs           Run basedirs test across all backends"
+	@echo "  make test-file-prefix-map    Run basedirs vs -ffile-prefix-map test"
 	@echo "  make test-multilevel         Run multi-level cache test across all backends"
 	@echo "  make test-multilevel-chain   Run multi-level backfill chain test (4 levels)"
 	@echo ""
@@ -125,7 +145,8 @@ $(PROJECT_ROOT)/target/integration-cargo-cache:
 $(COVERAGE_DIR)/profraw:
 	@mkdir -p $@
 
-$(SCCACHE_BIN): $(PROJECT_ROOT)/Cargo.toml $(PROJECT_ROOT)/Cargo.lock
+$(SCCACHE_BIN): $(PROJECT_ROOT)/Cargo.toml $(PROJECT_ROOT)/Cargo.lock \
+               | $(PROJECT_ROOT)/target/integration-cargo-cache $(COVERAGE_DIR)/profraw
 	$(call group,Building $*)
 ifdef WITH_COVERAGE
 	@echo "Building sccache with coverage instrumentation in Docker..."
@@ -138,10 +159,10 @@ endif
 		-w /sccache \
 		-e OPENSSL_NO_VENDOR=1 \
 		$(if $(WITH_COVERAGE),-e RUSTFLAGS="-Cinstrument-coverage -Ccodegen-units=1 -Copt-level=0 -Coverflow-checks=off" -e CARGO_INCREMENTAL=0 -e "LLVM_PROFILE_FILE=/tmp/build-%p-%m.profraw") \
-		rust:latest \
+		docker.io/library/rust:latest \
 		bash -c "apt-get update -qq && apt-get install -y -qq libssl-dev pkg-config && \
 		         cargo build --all-features $(BUILD_TARGET_DIR) && \
-		         chown -R $(UID):$(GID) target"
+		         $(CHOWN_BACK) target"
 	@echo "Binary built: $(SCCACHE_BIN)"
 	@ls -lh $(SCCACHE_BIN)
 	$(call endgroup)
@@ -158,8 +179,14 @@ clean-%:
 test-%: build clean-%
 	$(call group,Testing $*)
 	@echo "Testing $*..."
-	@docker compose $(call profiles,$*) up --quiet-pull -d $(SERVICES_$*)
-	@docker compose $(call profiles,$*) run --quiet-pull --rm test-$*
+	@docker compose $(call profiles,$*) up -d $(filter-out %-setup,$(SERVICES_$*))
+	@# Synchrnously run *-setup services since podman compose doesn't reliable
+	@# respect 'depends_on: service_completed_successfully'.
+	@for s in $(filter %-setup,$(SERVICES_$*)); do \
+		docker compose $(call profiles,$*) run --rm $$s || exit 1; \
+	done
+	@rm -f $(COVERAGE_DIR)/sccache.log
+	@docker compose $(call profiles,$*) run --rm test-$*
 	@docker compose $(call profiles,$*) down
 	@echo "$* test completed"
 	$(call endgroup)
@@ -193,7 +220,7 @@ coverage-report:
 		-v sccache-coverage-tools:/usr/local/cargo/bin \
 		-v sccache-rustup:/usr/local/rustup \
 		-w /sccache \
-		rust:latest \
+		docker.io/library/rust:latest \
 		bash -c "rustup component add llvm-tools 2>/dev/null || true && \
 		         (which grcov >/dev/null 2>&1 || cargo install grcov --locked) && \
 		         mkdir -p target/integration-coverage/reports && \
@@ -207,7 +234,7 @@ coverage-report:
 		           --ignore '/*' \
 		           --ignore 'build.rs' \
 		           --excl-br-line '^\s*((debug_)?assert(_eq|_ne)?!|#\[derive\()' && \
-		         chown -R $(UID):$(GID) target/integration-coverage"
+		         $(CHOWN_BACK) target/integration-coverage"
 	$(call endgroup)
 	@echo ""
 	@echo "Coverage report generated:"

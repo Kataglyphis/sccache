@@ -19,34 +19,12 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use tokio::sync::OnceCell;
 
-#[cfg(any(
-    feature = "azure",
-    feature = "gcs",
-    feature = "gha",
-    feature = "memcached",
-    feature = "redis",
-    feature = "s3",
-    feature = "webdav",
-    feature = "oss",
-    feature = "cos"
-))]
-use crate::cache::build_single_cache;
 use crate::cache::disk::DiskCache;
-use crate::cache::{Cache, CacheMode, CacheWrite, Storage};
+use crate::cache::{Cache, CacheMode, CacheStorage, CacheWrite, Storage};
+use crate::cache::{PreprocessorCacheStorage, build_single_cache, gcs_fallback_storage};
 use crate::compiler::PreprocessorCacheEntry;
-#[cfg(any(
-    feature = "azure",
-    feature = "gcs",
-    feature = "gha",
-    feature = "memcached",
-    feature = "redis",
-    feature = "s3",
-    feature = "webdav",
-    feature = "oss",
-    feature = "cos"
-))]
-use crate::config::CacheType;
 use crate::config::{Config, PreprocessorCacheModeConfig, WriteErrorPolicy};
 use crate::errors::*;
 
@@ -345,6 +323,10 @@ impl MultiLevelStats {
 pub struct MultiLevelStorage {
     levels: Vec<Arc<dyn Storage>>,
     write_error_policy: WriteErrorPolicy,
+    /// Cache mode of each level, resolved once and then reused. `check()` can
+    /// be expensive (a remote read plus a write of `.sccache_check`), so it
+    /// must not run on every cache write.
+    level_modes: Vec<OnceCell<CacheMode>>,
     /// Lock-free atomic statistics per level
     atomic_stats: Vec<Arc<AtomicLevelStats>>,
     /// Base directories for path normalization, propagated to compiler pipeline
@@ -380,10 +362,12 @@ impl MultiLevelStorage {
     ) -> Self {
         let atomic_stats = AtomicLevelStats::from_levels(&levels);
         let basedirs = Self::collect_basedirs(&levels);
+        let level_modes = levels.iter().map(|_| OnceCell::new()).collect();
 
         MultiLevelStorage {
             levels,
             write_error_policy,
+            level_modes,
             atomic_stats,
             basedirs,
         }
@@ -445,123 +429,25 @@ impl MultiLevelStorage {
                 trace!("Added disk cache level");
             } else {
                 // Build remote cache - get the appropriate CacheType
-                #[cfg(any(
-                    feature = "azure",
-                    feature = "gcs",
-                    feature = "gha",
-                    feature = "memcached",
-                    feature = "redis",
-                    feature = "s3",
-                    feature = "webdav",
-                    feature = "oss",
-                    feature = "cos"
-                ))]
-                {
-                    let cache_type = match level_name.to_lowercase().as_str() {
-                        #[cfg(feature = "s3")]
-                        "s3" => config.cache_configs.s3.clone().map(CacheType::S3),
-                        #[cfg(not(feature = "s3"))]
-                        "s3" => return Err(anyhow!("Cache level 's3' requires the 's3' feature")),
-                        #[cfg(feature = "redis")]
-                        "redis" => config.cache_configs.redis.clone().map(CacheType::Redis),
-                        #[cfg(not(feature = "redis"))]
-                        "redis" => {
-                            return Err(anyhow!(
-                                "Cache level 'redis' requires the 'redis' feature"
-                            ));
-                        }
-                        #[cfg(feature = "memcached")]
-                        "memcached" => config
-                            .cache_configs
-                            .memcached
-                            .clone()
-                            .map(CacheType::Memcached),
-                        #[cfg(not(feature = "memcached"))]
-                        "memcached" => {
-                            return Err(anyhow!(
-                                "Cache level 'memcached' requires the 'memcached' feature"
-                            ));
-                        }
-                        #[cfg(feature = "gcs")]
-                        "gcs" => config.cache_configs.gcs.clone().map(CacheType::GCS),
-                        #[cfg(not(feature = "gcs"))]
-                        "gcs" => {
-                            return Err(anyhow!("Cache level 'gcs' requires the 'gcs' feature"));
-                        }
-                        #[cfg(feature = "gha")]
-                        "gha" => config.cache_configs.gha.clone().map(CacheType::GHA),
-                        #[cfg(not(feature = "gha"))]
-                        "gha" => {
-                            return Err(anyhow!("Cache level 'gha' requires the 'gha' feature"));
-                        }
-                        #[cfg(feature = "azure")]
-                        "azure" => config.cache_configs.azure.clone().map(CacheType::Azure),
-                        #[cfg(not(feature = "azure"))]
-                        "azure" => {
-                            return Err(anyhow!(
-                                "Cache level 'azure' requires the 'azure' feature"
-                            ));
-                        }
-                        #[cfg(feature = "webdav")]
-                        "webdav" => config.cache_configs.webdav.clone().map(CacheType::Webdav),
-                        #[cfg(not(feature = "webdav"))]
-                        "webdav" => {
-                            return Err(anyhow!(
-                                "Cache level 'webdav' requires the 'webdav' feature"
-                            ));
-                        }
-                        #[cfg(feature = "oss")]
-                        "oss" => config.cache_configs.oss.clone().map(CacheType::OSS),
-                        #[cfg(not(feature = "oss"))]
-                        "oss" => {
-                            return Err(anyhow!("Cache level 'oss' requires the 'oss' feature"));
-                        }
-                        #[cfg(feature = "cos")]
-                        "cos" => config.cache_configs.cos.clone().map(CacheType::COS),
-                        #[cfg(not(feature = "cos"))]
-                        "cos" => {
-                            return Err(anyhow!("Cache level 'cos' requires the 'cos' feature"));
-                        }
-                        _ => {
-                            return Err(anyhow!("Unknown cache level: '{}'", level_name));
-                        }
-                    };
-
-                    if let Some(cache_type) = cache_type {
-                        let storage = build_single_cache(
-                            &cache_type,
-                            &config.basedirs,
-                            pool,
-                            config.skip_cache_check,
-                        )
+                let cache_type = config.cache_configs.cache_type_by_name(level_name)?;
+                let cache_type = cache_type.ok_or_else(|| {
+                    anyhow!(
+                        "Cache level '{}' specified in SCCACHE_MULTILEVEL_CHAIN but not configured (missing environment variables)",
+                        level_name
+                    )
+                })?;
+                let storage =
+                    build_single_cache(&cache_type, &config.basedirs, config.skip_cache_check)
                         .with_context(|| {
                             format!("Failed to build cache for level '{}'", level_name)
                         })?;
-                        storages.push(storage);
-                        trace!("Added cache level: {}", level_name);
-                    } else {
-                        return Err(anyhow!(
-                            "Cache level '{}' specified in SCCACHE_MULTILEVEL_CHAIN but not configured (missing environment variables)",
-                            level_name
-                        ));
-                    }
-                }
-                #[cfg(not(any(
-                    feature = "azure",
-                    feature = "gcs",
-                    feature = "gha",
-                    feature = "memcached",
-                    feature = "redis",
-                    feature = "s3",
-                    feature = "webdav",
-                    feature = "oss",
-                    feature = "cos"
-                )))]
+                storages.push(storage);
+                trace!("Added cache level: {}", level_name);
+                if let Some(fallback) =
+                    gcs_fallback_storage(&cache_type, &config.basedirs, config.skip_cache_check)?
                 {
-                    return Err(anyhow!(
-                        "Cache level '{}' requires a backend feature to be enabled (e.g., --features redis,s3)",
-                        level_name
-                    ));
+                    storages.push(fallback);
+                    trace!("Added the fallback level of: {}", level_name);
                 }
             }
         }
@@ -584,6 +470,26 @@ impl MultiLevelStorage {
         )))
     }
 
+    /// Cache mode of level `idx`, probing the level at most once.
+    ///
+    /// The result is reused for the lifetime of the storage, the same way the
+    /// single-backend path resolves its mode once at server startup. A level
+    /// whose check fails is treated as writable: the write itself then reports
+    /// the error and `write_error_policy` decides what to do with it.
+    async fn level_mode(&self, idx: usize) -> CacheMode {
+        *self.level_modes[idx]
+            .get_or_init(|| async {
+                match self.levels[idx].check().await {
+                    Ok(mode) => mode,
+                    Err(error) => {
+                        warn!("Cache level {} check failed: {}; trying writes", idx, error);
+                        CacheMode::ReadWrite
+                    }
+                }
+            })
+            .await
+    }
+
     /// Helper to write cache entry from raw bytes.
     ///
     /// Used during backfill operations to efficiently copy data between levels.
@@ -597,11 +503,72 @@ impl MultiLevelStorage {
         Ok(())
     }
 
+    fn record_read_hit(&self, hit_level: usize, duration: Duration) {
+        inc_stat!(self.atomic_stats.get(hit_level), hits, 1);
+        inc_stat!(
+            self.atomic_stats.get(hit_level),
+            hit_duration_nanos,
+            duration.as_nanos() as u64
+        );
+        for miss_idx in 0..hit_level {
+            inc_stat!(self.atomic_stats.get(miss_idx), misses, 1);
+        }
+    }
+
+    fn record_all_read_misses(&self) {
+        for idx in 0..self.levels.len() {
+            inc_stat!(self.atomic_stats.get(idx), misses, 1);
+        }
+    }
+
+    fn backfill_raw_hit(&self, key: &str, raw_bytes: &Bytes, hit_level: usize) {
+        if hit_level == 0 {
+            return;
+        }
+
+        inc_stat!(
+            self.atomic_stats.get(hit_level),
+            backfills_from,
+            hit_level as u64
+        );
+
+        for backfill_idx in 0..hit_level {
+            let key = key.to_owned();
+            let raw_bytes = raw_bytes.clone();
+            let level = Arc::clone(&self.levels[backfill_idx]);
+            let stats = self.atomic_stats.get(backfill_idx).map(Arc::clone);
+
+            tokio::spawn(async move {
+                match Self::write_entry_from_bytes(&level, &key, &raw_bytes).await {
+                    Ok(_) => {
+                        trace!(
+                            "Backfilled cache level {} from level {}",
+                            backfill_idx, hit_level
+                        );
+                        inc_stat!(stats.as_deref(), backfills_to, 1);
+                    }
+                    Err(error) => {
+                        debug!(
+                            "Background backfill from level {} to level {} failed: {}",
+                            hit_level, backfill_idx, error
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    /// Whether a check failure on level `idx` must fail the whole storage.
+    fn is_required_level(&self, idx: usize) -> bool {
+        self.write_error_policy == WriteErrorPolicy::All
+            || (idx == 0 && self.write_error_policy == WriteErrorPolicy::L0)
+    }
+
     /// Write to levels starting from `start_idx` asynchronously
     async fn write_remaining_levels_async(&self, key: &str, data: &Bytes, start_idx: usize) {
         for (idx, level) in self.levels.iter().enumerate().skip(start_idx) {
             // Check if level is read-only before spawning task
-            if matches!(level.check().await, Ok(CacheMode::ReadOnly)) {
+            if self.level_mode(idx).await == CacheMode::ReadOnly {
                 debug!("Level {} is read-only, skipping write", idx);
                 continue;
             }
@@ -635,88 +602,39 @@ impl MultiLevelStorage {
 }
 
 #[async_trait]
-impl Storage for MultiLevelStorage {
+impl CacheStorage for MultiLevelStorage {
     async fn get(&self, key: &str) -> Result<Cache> {
         for (idx, level) in self.levels.iter().enumerate() {
             let start = Instant::now();
-            match level.get(key).await {
+            let mut raw_bytes_for_backfill = None;
+            let cache_result = if idx > 0 {
+                match level.get_with_raw(key).await {
+                    Ok((cache, raw_bytes)) => {
+                        raw_bytes_for_backfill = raw_bytes;
+                        Ok(cache)
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                level.get(key).await
+            };
+
+            match cache_result {
                 Ok(Cache::Hit(entry)) => {
                     let duration = start.elapsed();
                     debug!("Cache hit at level {} in {:?}", idx, duration);
 
-                    // Update stats
-                    inc_stat!(self.atomic_stats.get(idx), hits, 1);
-                    inc_stat!(
-                        self.atomic_stats.get(idx),
-                        hit_duration_nanos,
-                        duration.as_nanos() as u64
-                    );
-                    // Mark misses for all levels checked before this hit
-                    for miss_idx in 0..idx {
-                        inc_stat!(self.atomic_stats.get(miss_idx), misses, 1);
-                    }
+                    self.record_read_hit(idx, duration);
 
-                    // If hit at level > 0, backfill to faster levels (L0 to L(idx-1))
-                    if idx > 0 {
-                        let key_str = key.to_string();
-                        let hit_level = idx;
-
-                        // Try to get raw bytes for backfilling
-                        match level.get_raw(key).await {
-                            Ok(Some(raw_bytes)) => {
-                                // Update backfill stats
-                                inc_stat!(
-                                    self.atomic_stats.get(hit_level),
-                                    backfills_from,
-                                    idx as u64
-                                );
-
-                                // Spawn background backfill tasks for each faster level
-                                // Iterate slice directly instead of creating Vec
-                                for backfill_idx in 0..idx {
-                                    let key_bf = key_str.clone();
-                                    let bytes_bf = raw_bytes.clone();
-                                    let level_bf = Arc::clone(&self.levels[backfill_idx]);
-                                    let stats_arc =
-                                        self.atomic_stats.get(backfill_idx).map(Arc::clone);
-
-                                    tokio::spawn(async move {
-                                        match Self::write_entry_from_bytes(
-                                            &level_bf, &key_bf, &bytes_bf,
-                                        )
-                                        .await
-                                        {
-                                            Ok(_) => {
-                                                trace!(
-                                                    "Backfilled cache level {} from level {}",
-                                                    backfill_idx, hit_level
-                                                );
-                                                // Update backfill_to stats
-                                                inc_stat!(stats_arc.as_deref(), backfills_to, 1);
-                                            }
-                                            Err(e) => {
-                                                debug!(
-                                                    "Background backfill from level {} to level {} failed: {}",
-                                                    hit_level, backfill_idx, e
-                                                );
-                                            }
-                                        }
-                                    });
-                                }
-                            }
-                            Ok(None) => {
-                                debug!(
-                                    "Cache backend at level {} does not support get_raw(), skipping backfill",
-                                    hit_level
-                                );
-                            }
-                            Err(e) => {
-                                debug!(
-                                    "Failed to get raw bytes from level {} for backfill: {}",
-                                    hit_level, e
-                                );
-                            }
-                        }
+                    // Raw bytes obtained above are reused for backfilling;
+                    // no second read is needed for a raw-capable level.
+                    if let Some(raw_bytes) = raw_bytes_for_backfill {
+                        self.backfill_raw_hit(key, &raw_bytes, idx);
+                    } else if idx > 0 {
+                        debug!(
+                            "Cache backend at level {} does not support get_raw(), skipping backfill",
+                            idx
+                        );
                     }
 
                     return Ok(Cache::Hit(entry));
@@ -739,20 +657,31 @@ impl Storage for MultiLevelStorage {
         }
         debug!("Cache miss at all levels");
 
-        // Mark final miss for all checked levels
-        for idx in 0..self.levels.len() {
-            inc_stat!(self.atomic_stats.get(idx), misses, 1);
-        }
+        self.record_all_read_misses();
 
         Ok(Cache::Miss)
     }
 
     async fn get_raw(&self, key: &str) -> Result<Option<Bytes>> {
-        for level in &self.levels {
-            if let Some(bytes) = level.get_raw(key).await? {
-                return Ok(Some(bytes));
+        for (idx, level) in self.levels.iter().enumerate() {
+            let start = Instant::now();
+            match level.get_raw(key).await {
+                Ok(Some(bytes)) => {
+                    self.record_read_hit(idx, start.elapsed());
+                    self.backfill_raw_hit(key, &bytes, idx);
+                    return Ok(Some(bytes));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    warn!(
+                        "Error checking cache level {}: {}, trying next level",
+                        idx, error
+                    );
+                }
             }
         }
+
+        self.record_all_read_misses();
         Ok(None)
     }
 
@@ -779,7 +708,7 @@ impl Storage for MultiLevelStorage {
                 // Fail only if L0 write fails (unless L0 is read-only)
                 if let Some(l0) = self.levels.first() {
                     // Check if L0 is read-only before attempting write
-                    if matches!(l0.check().await, Ok(CacheMode::ReadOnly)) {
+                    if self.level_mode(0).await == CacheMode::ReadOnly {
                         debug!("Level 0 is read-only, skipping L0 write");
                     } else {
                         // Attempt write and propagate errors
@@ -824,15 +753,15 @@ impl Storage for MultiLevelStorage {
                         let start = Instant::now();
                         let result = Self::write_entry_from_bytes(&level, &key_str, &data).await;
                         let duration = start.elapsed();
-                        (idx, result, level, duration, stats_arc)
+                        (idx, result, duration, stats_arc)
                     };
 
                     if idx == 0 {
                         // L0 synchronous
-                        let (idx, result, level, duration, stats_arc) = write_task.await;
+                        let (idx, result, duration, stats_arc) = write_task.await;
                         if let Err(e) = result {
                             // Check if read-only before failing
-                            if !matches!(level.check().await, Ok(CacheMode::ReadOnly)) {
+                            if self.level_mode(idx).await != CacheMode::ReadOnly {
                                 inc_stat!(stats_arc.as_deref(), write_failures, 1);
                                 return Err(anyhow!(
                                     "Failed to write to cache level {}: {}",
@@ -859,10 +788,10 @@ impl Storage for MultiLevelStorage {
                 drop(tx);
 
                 // Check async results
-                while let Some((idx, result, level, duration, stats_arc)) = rx.recv().await {
+                while let Some((idx, result, duration, stats_arc)) = rx.recv().await {
                     if let Err(e) = result {
                         // Check if read-only before failing
-                        if !matches!(level.check().await, Ok(CacheMode::ReadOnly)) {
+                        if self.level_mode(idx).await != CacheMode::ReadOnly {
                             inc_stat!(stats_arc.as_deref(), write_failures, 1);
                             return Err(anyhow!("Failed to write to cache level {}: {}", idx, e));
                         }
@@ -882,22 +811,55 @@ impl Storage for MultiLevelStorage {
     }
 
     async fn check(&self) -> Result<CacheMode> {
-        let mut result = CacheMode::ReadWrite;
+        // The composite is writable when any level is writable: put()
+        // already skips read-only levels on writes, so a read-only level
+        // must not demote the whole chain (e.g. a writable local disk in
+        // front of a read-only shared remote). Only a chain in which
+        // every level is read-only is itself read-only.
+        let mut result = CacheMode::ReadOnly;
+        if self.levels.is_empty() {
+            return Ok(CacheMode::ReadWrite);
+        }
         for (idx, level) in self.levels.iter().enumerate() {
-            match level.check().await {
+            let checked = match self.level_modes[idx].get() {
+                Some(mode) => Ok(*mode),
+                None => level.check().await,
+            };
+            // Remember the outcome so that writes don't probe the level again.
+            // A failed required level is not recorded: the error is returned
+            // and the next check() probes it again.
+            match &checked {
+                Ok(mode) => {
+                    let _ = self.level_modes[idx].set(*mode);
+                }
+                Err(_) if !self.is_required_level(idx) => {
+                    let _ = self.level_modes[idx].set(CacheMode::ReadWrite);
+                }
+                Err(_) => {}
+            }
+            match checked {
                 Ok(CacheMode::ReadOnly) => {
-                    result = CacheMode::ReadOnly;
                     debug!("Cache level {} is read-only", idx);
                 }
                 Ok(CacheMode::ReadWrite) => {
+                    result = CacheMode::ReadWrite;
                     trace!("Cache level {} is read-write", idx);
                 }
-                Err(e) => {
-                    warn!("Error checking cache level {}: {}", idx, e);
-                    return Err(e);
+                Err(error) if self.is_required_level(idx) => {
+                    warn!("Error checking required cache level {}: {}", idx, error);
+                    return Err(error);
+                }
+                Err(error) => {
+                    // A tolerated check failure must not make the composite
+                    // permanently read-only. The level may recover and be
+                    // writable later; actual write failures are handled by
+                    // write_error_policy.
+                    result = CacheMode::ReadWrite;
+                    warn!("Cache level {} is unavailable: {}; continuing", idx, error);
                 }
             }
         }
+        debug!("Multi-level cache mode: {:?}", result);
         Ok(result)
     }
 
@@ -929,15 +891,18 @@ impl Storage for MultiLevelStorage {
         Some(self.stats())
     }
 
+    fn basedirs(&self) -> &[Vec<u8>] {
+        &self.basedirs
+    }
+}
+
+#[async_trait]
+impl PreprocessorCacheStorage for MultiLevelStorage {
     fn preprocessor_cache_mode_config(&self) -> PreprocessorCacheModeConfig {
         self.levels
             .first()
             .map(|level| level.preprocessor_cache_mode_config())
             .unwrap_or_default()
-    }
-
-    fn basedirs(&self) -> &[Vec<u8>] {
-        &self.basedirs
     }
 
     async fn get_preprocessor_cache_entry(

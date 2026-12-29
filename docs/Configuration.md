@@ -4,7 +4,15 @@
 
 ```toml
 # If specified, wait this long for the server to start up.
+# The environment variable SCCACHE_SERVER_STARTUP_TIMEOUT_MS takes precedence.
 server_startup_timeout_ms = 10000
+
+# If specified, cap the size of the server log file written when
+# `SCCACHE_ERROR_LOG` is set. Once the file grows past this size, the
+# server renames it to `<file>.1`, replacing any earlier one, and starts a
+# new log; it checks when it starts and then periodically while running.
+# Accepts a byte count or a string with a K/M/G/T suffix.
+error_log_max_size = "10M"
 
 # Base directories to strip from source paths during cache key
 # computation.
@@ -19,6 +27,19 @@ server_startup_timeout_ms = 10000
 # is used.
 #
 # Path matching is case-insensitive on Windows and case-sensitive on other OSes.
+#
+# Applies to the preprocessed source and to the compiler arguments
+# alike, so that a flag naming the tree, such as
+# -ffile-prefix-map=/home/user/project=., does not tie the cache
+# entry to one checkout. In an argument only the places expected to
+# spell a pathname are considered: the whole argument, the value of
+# an =-separated option, and the value glued to a short option.
+#
+# For Rust, also applies to the working directory, the CARGO_*
+# variables and the variables read with env!, such as OUT_DIR.
+#
+# For how basedirs interact with preprocessor cache mode, see
+# docs/Local.md.
 #
 # Example:
 #   basedir = ["/home/user/project"] results in the path prefix rewrite:
@@ -93,6 +114,12 @@ cred_path = "/psst/secret/cred"
 bucket = "bucket"
 key_prefix = "prefix"
 
+# Optional bucket to look up when [cache.gcs] misses. It is always read-only,
+# so it takes no rw_mode, and it can't have a fallback of its own.
+[cache.gcs.fallback]
+bucket = "other-bucket"
+key_prefix = "prefix"
+
 [cache.gha]
 url = "http://localhost"
 token = "secret"
@@ -125,6 +152,9 @@ db = 1
 # Entry expiration time in seconds. Default is 0 (never expire)
 expiration = 3600
 key_prefix = "/custom/prefix/if/need"
+# Optional positive IO deadline in seconds, including connection-pool acquisition.
+# Unset preserves the Redis backend's existing timeouts.
+# io_timeout_secs = 2
 
 [cache.s3]
 bucket = "name"
@@ -146,6 +176,8 @@ username = "alice"
 password = "secret12"
 # Mutually exclusive with username & password. Bearer token value
 token = "token123"
+# Skip PROPFIND/MKCOL calls before writes, for servers that don't support them
+disable_create_dir = false
 
 [cache.oss]
 bucket = "name"
@@ -178,22 +210,31 @@ Note that some env variables may need sccache server restart to take effect.
 ### misc
 
 * `SCCACHE_ALLOW_CORE_DUMPS` to enable core dumps by the server
+* `SCCACHE_ALLOW_INCREMENTAL` set to `1` to allow Rust builds with `CARGO_INCREMENTAL=1`, leaving incremental crates uncached, or to `cache` to cache them too. See [Rust caveats](Rust.md)
+* `SCCACHE_CACHE_PROC_MACROS` set to `1` in the environment of a compile to cache Rust `proc-macro` crates. See [Rust caveats](Rust.md)
 * `SCCACHE_CONF` configuration file path
-* `SCCACHE_BASEDIRS` base directory (or directories) to strip from paths for cache key computation. This is similar to ccache's `CCACHE_BASEDIR` and enables cache hits across different absolute paths when compiling the same source code. Multiple directories can be separated by `;` on Windows hosts and by `:` on any other operating system. When multiple directories are specified, the longest matching prefix is used. Path matching is **case-insensitive** on Windows and **case-sensitive** on other operating systems. Environment variable takes precedence over file configuration. Only absolute paths are supported; relative paths will cause an error and prevent the server from start.
+* `SCCACHE_BASEDIRS` base directory (or directories) to strip from paths for cache key computation. This is similar to ccache's `CCACHE_BASEDIR` and enables cache hits across different absolute paths when compiling the same source code. Multiple directories can be separated by `;` on Windows hosts and by `:` on any other operating system. When multiple directories are specified, the longest matching prefix is used. Path matching is **case-insensitive** on Windows and **case-sensitive** on other operating systems. Environment variable takes precedence over file configuration. Only absolute paths are supported; relative paths will cause an error and prevent the server from start. Also read from the environment of each compile, where it replaces the server's basedirs for that compile, so each checkout can set its own root; an empty value turns basedirs off, and a value with a relative path or not valid UTF-8 is ignored with a warning. Names are case-insensitive on Windows.
+* `SCCACHE_BASEDIRS_GIT_ROOT` set to `true`, `on` or `1` to also strip the root of the git working tree each compile belongs to. Read from the environment of each compile; a value other than those and `false`, `off` or `0` turns it off with a warning. The root is stripped even when `SCCACHE_BASEDIRS` is empty. See [the README](../README.md#sharing-the-cache-between-git-worktrees)
+* `SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS` comma-separated names of variables that a Rust crate reads with `env!` or `option_env!` whose values are hashed without stripping `SCCACHE_BASEDIRS`, e.g. `CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH`. Read from the environment of each compile; empty or not valid UTF-8 means none. Names are case-insensitive on Windows. See [Rust caveats](Rust.md)
 * `SCCACHE_CACHED_CONF`
+* `SCCACHE_DIST_CLIENT_CACHE_DIR` distributed toolchain cache directory; overrides `[dist].cache_dir` from the configuration file.
+* `SCCACHE_DTLTO_JOBS` how many ThinLTO backend jobs `sccache --dtlto` runs at a time. Defaults to the number of CPUs. See [ThinLTO](ThinLTO.md)
 * `SCCACHE_IDLE_TIMEOUT` how long the local daemon process waits for more client requests before exiting, in seconds. Set to `0` to run sccache permanently
 * `SCCACHE_STARTUP_NOTIFY` specify a path to a socket which will be used for server completion notification
+* `SCCACHE_SERVER_STARTUP_TIMEOUT_MS` how long the client waits for the server to start up, in milliseconds (default `10000`, must be greater than 0). The server checks its cache storage before it reports ready, so a slow or busy remote backend can need more. Environment variable takes precedence over `server_startup_timeout_ms` in the configuration file.
 * `SCCACHE_MAX_FRAME_LENGTH` how much data can be transferred between client and server
 * `SCCACHE_NO_DAEMON` set to `1` to disable putting the server to the background
-* `SCCACHE_CLIENT_SIDE` set to `1` to run the compile in the client process and use the daemon only as a gateway to the cache storage (see [the architecture doc](Architecture.md#client-side-mode-sccache_client_side)). This is the recommended mode and is expected to become the only supported configuration in the future. Ignored when `SCCACHE_ERROR_LOG` or distributed compilation is in use.
-* `SCCACHE_SKIP_CACHE_CHECK` set to `true`, `on`, or `1` to skip remote cache capability checks. The configured backend `rw_mode` is used without reading or writing `.sccache_check`. The user is responsible for ensuring that the cache is reachable and grants the configured access.
-* `SCCACHE_CACHE_MULTIARCH` to disable caching of multi architecture builds.
+* `SCCACHE_CLIENT_SIDE` set to `1` to run the compile in the client process and use the daemon only as a gateway to the cache storage (see [the architecture doc](Architecture.md#client-side-mode-sccache_client_side)). This is the recommended mode and is expected to become the only supported configuration in the future. Ignored when `SCCACHE_LOG` or distributed compilation is in use.
+* `SCCACHE_CACHE_READ_TIMEOUT_SECS` how long, in seconds, a cache lookup may take before sccache gives up on it and compiles locally. Defaults to `60`. A lower value helps when the storage backend is slow or unresponsive rather than failing outright, for example in CI.
+* `SCCACHE_SKIP_CACHE_CHECK` set to `true`, `on`, or `1` to skip remote cache capability checks. The configured backend `rw_mode` is used without reading or writing `.sccache_check`. The user is responsible for ensuring that the cache is reachable and grants the configured access. Without it, a rate-limited write of `.sccache_check` (many servers starting at once against the same bucket) is treated as writable; any other write failure makes the cache read-only.
+* `SCCACHE_CACHE_MULTIARCH` set (to any value, even `0`) to enable caching of builds with several different `-arch` flags, which are not cached by default. See [the caching doc](Caching.md#cc-compiler).
 * `SCCACHE_CACHE_ZSTD_LEVEL` to set zstd compression level of cache. the range is `1-22` and default is `3`.
   - For example, in `10`, it have about 0.9x size with about 1.6x time than default `3` (tested with compiling sccache code)
   - This option will only applied to newly compressed cache and don't affect existing cache.
   - If you want to be apply to all cache, you should reset cache and make new cache.
 * `SCCACHE_LOG_MILLIS` when set (to any value), enables millisecond precision timestamps in log output instead of the default second precision.
 * `SCCACHE_ERROR_LOG` path to a file where sccache will log errors
+* `SCCACHE_ERROR_LOG_MAX_SIZE` maximum size of the `SCCACHE_ERROR_LOG` file before it is rotated to `<file>.1`, as a byte count or a size with a K/M/G/T suffix (e.g. `10M`); overrides `error_log_max_size` from the configuration file
 * `SCCACHE_LOG` log level, accepting standard env_logger values, see [env_logger documentation](https://docs.rs/env_logger/latest/env_logger/#enabling-logging) for details
 
 ### cache configs
@@ -270,6 +311,7 @@ will default to `us-east-1`.
 * `SCCACHE_REDIS_DB` redis database (optional, default is 0).
 * `SCCACHE_REDIS_EXPIRATION` / `SCCACHE_REDIS_TTL` ttl for redis cache, don't set for default behavior.
 * `SCCACHE_REDIS_KEY_PREFIX` key prefix (optional).
+* `SCCACHE_REDIS_IO_TIMEOUT_SECS` optional positive integer deadline in seconds for Redis read/write IO, including connection-pool acquisition. Unset preserves existing backend timeouts; see [Redis.md](Redis.md).
 * `SCCACHE_REDIS_RW_MODE` allows to use redis backend in read-only mode if set to `READ_ONLY`
 
 The full url appears then as `redis://user:passwd@1.2.3.4:6379/?db=1`.
@@ -290,6 +332,7 @@ The full url appears then as `redis://user:passwd@1.2.3.4:6379/?db=1`.
 * `SCCACHE_GCS_CREDENTIALS_URL`
 * `SCCACHE_GCS_KEY_PATH`
 * `SCCACHE_GCS_RW_MODE`
+* `SCCACHE_GCS_FALLBACK_BUCKET` a read-only bucket to look up when `SCCACHE_GCS_BUCKET` misses, see [Gcs.md](Gcs.md#fallback-bucket). `SCCACHE_GCS_FALLBACK_KEY_PREFIX`, `SCCACHE_GCS_FALLBACK_CREDENTIALS_URL`, `SCCACHE_GCS_FALLBACK_KEY_PATH` and `SCCACHE_GCS_FALLBACK_SERVICE_ACCOUNT` configure it like their `SCCACHE_GCS_*` counterparts.
 
 #### azure
 
@@ -318,6 +361,7 @@ When using Entra ID, credentials are read from the ambient `AZURE_*` environment
 * `SCCACHE_WEBDAV_PASSWORD` a password to authenticate with webdav service (optional).
 * `SCCACHE_WEBDAV_TOKEN` a token to authenticate with webdav service (optional) - may be used instead of login & password.
 * `SCCACHE_WEBDAV_RW_MODE` allows to use webdav backend in read-only mode if set to `READ_ONLY`
+* `SCCACHE_WEBDAV_DISABLE_CREATE_DIR` skip PROPFIND/MKCOL calls before writes, for servers that don't support them (optional).
 
 #### OSS
 

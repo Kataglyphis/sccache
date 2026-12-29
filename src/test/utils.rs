@@ -31,21 +31,21 @@ use crate::jobserver::Client;
 /// Return a `Vec` with each listed entry converted to an owned `String`.
 macro_rules! stringvec {
     ( $( $x:expr ),* ) => {
-        vec!($( $x.to_owned(), )*)
+        vec![$( $x.to_owned(), )*]
     };
 }
 
 /// Return a `Vec` with each listed entry converted to an owned `OsString`.
 macro_rules! ovec {
     ( $( $x:expr ),* ) => {
-        vec!($( ::std::ffi::OsString::from($x), )*)
+        vec![$( ::std::ffi::OsString::from($x), )*]
     };
 }
 
 /// Return a `Vec` with each listed entry converted to an owned `PathBuf`.
 macro_rules! pathvec {
     ( $( $x:expr ),* ) => {
-        vec!($( ::std::path::PathBuf::from($x), )*)
+        vec![$( ::std::path::PathBuf::from($x), )*]
     };
 }
 
@@ -89,6 +89,24 @@ pub fn new_creator() -> Arc<Mutex<MockCommandCreator>> {
 
 pub fn next_command(creator: &Arc<Mutex<MockCommandCreator>>, child: Result<MockChild>) {
     creator.lock().unwrap().next_command_spawns(child);
+}
+
+/// Queue the answers to the two probes made to identify the assembler, by gcc
+/// detection or by the first clang compilation with -fno-integrated-as, in the
+/// order they are run: its version, then where it lives.
+pub fn next_assembler(creator: &Arc<Mutex<MockCommandCreator>>, version: &str, path: &str) {
+    for (probe, output) in [("-Wa,--version", version), ("-print-prog-name=as", path)] {
+        let output = output.to_owned();
+        next_command_calls(creator, move |args| {
+            assert!(
+                args.iter().any(|arg| arg == probe),
+                "{} missing from assembler probe: {:?}",
+                probe,
+                args
+            );
+            Ok(MockChild::new(exit_status(0), &output, ""))
+        });
+    }
 }
 
 pub fn next_command_calls<C: Fn(&[OsString]) -> Result<MockChild> + Send + 'static>(

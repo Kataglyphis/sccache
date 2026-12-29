@@ -24,16 +24,20 @@ See https://github.com/mozilla/sccache/blob/8567bbe2ba493153e76177c1f9a6f98cc7ba
 ### C/C++ compiler
 
 For C/C++, the hash is generated with a blake3 digest of the preprocessed
-file (-E with gcc/clang). For compilations that specify multiple `-arch` flags,
-these flags are rewritten to their corresponding preprocessor defines to allow
-pre-processing the file (e.g `-arch x86_64` is rewritten to `-D__X86_64__=1`),
-this can be enabled by setting the environment variable
-`SCCACHE_CACHE_MULTIARCH` but is disabled by default as it may not work in all
-cases.
+file (-E with gcc/clang). Compilations that specify several different `-arch`
+flags are only cached when the environment variable `SCCACHE_CACHE_MULTIARCH`
+is set. The file is then preprocessed once per architecture, with only that
+`-arch` flag, and every output goes into the hash, so that code only one of
+the targets sees (e.g. under `__aarch64__`) is taken into account.
 
 We also take into account in the hash:
 * Hash of the compiler binary
+* Hash of the assembler binary the compiler hands the compilation off to, and
+  the version it reports, when there is one: GCC always assembles that way,
+  clang only with `-fno-integrated-as`
 * Programming language
+* File name of the input, without its directory, since the compiler records it
+  in the object file
 * Flag required to compile for the given language
 * File in which to generate dependencies.
 * Commandline arguments for dependency generation
@@ -54,6 +58,14 @@ to the C/C++ compiler one, but with additional elements:
 
 * The path of the input file
 * The hash of the input file
+
+A hit on this key hands back the C/C++ compiler key that was stored with the
+entry, so the hash above is never computed on that path. What stands in for it
+is the list of include files recorded with the entry: the entry only counts as
+a hit if every one of them is still on disk with the contents it had.
+
+For how that list is checked when [`basedirs`](Configuration.md) is set, and
+what it cannot detect, see [the local doc](Local.md).
 
 Note that some compiler options can disable preprocessor cache mode. As of this
 writing, only `-Xpreprocessor` and `-Wp,*` do.

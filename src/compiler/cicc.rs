@@ -129,7 +129,10 @@ where
         _ => None,
     }
     .unwrap_or(arguments.len() - input_arg_offset_from_end);
-    let input = args.splice(input_loc..input_loc + 1, []).next().unwrap();
+    let input = args
+        .splice(input_loc..input_loc + 1, [])
+        .next()
+        .expect("a one-element range yields one element");
 
     let mut take_next = false;
     let mut outputs = HashMap::new();
@@ -243,7 +246,9 @@ where
         unhashed_args,
         extra_dist_files: extra_dist_files.clone(),
         extra_hash_files: extra_dist_files,
+        uses_external_assembler: false,
         msvc_show_includes: false,
+        msvc_explicit_language: false,
         profile_generate: false,
         color_mode: ColorMode::Off,
         suppress_rewrite_includes_only: false,
@@ -302,8 +307,8 @@ pub fn generate_compile_commands(
     if log_enabled!(log::Level::Trace) {
         trace!(
             "[{}]: {} command: {:?}",
-            out_file.file_name().unwrap().to_string_lossy(),
-            executable.file_name().unwrap().to_string_lossy(),
+            out_file.file_name().unwrap_or_default().to_string_lossy(),
+            executable.file_name().unwrap_or_default().to_string_lossy(),
             [
                 &[format!("cd {} &&", cwd.to_string_lossy()).to_string()],
                 &[executable.to_str().unwrap_or_default().to_string()][..],
@@ -319,6 +324,7 @@ pub fn generate_compile_commands(
         arguments,
         env_vars: env_vars.to_owned(),
         cwd: cwd.to_owned(),
+        share_jobserver: false,
     };
 
     #[cfg(not(feature = "dist-client"))]
@@ -334,7 +340,7 @@ pub fn generate_compile_commands(
             path_transformer.as_dist(out_file)?,
         ]);
         Some(dist::CompileCommand {
-            executable: path_transformer.as_dist(executable.canonicalize().unwrap().as_path())?,
+            executable: path_transformer.as_dist(executable.canonicalize().ok()?.as_path())?,
             arguments,
             env_vars: dist::osstring_tuples_to_strings(env_vars)?,
             cwd: path_transformer.as_dist_abs(cwd)?,
@@ -406,27 +412,29 @@ mod test {
 
     #[test]
     fn test_parse_ptxas_input_by_ptx_extension() {
-        let args = os_strings(&[
-            "-arch=sm_80",
-            "kernel.ptx",
-            "--some-new-flag",
-            "-o",
-            "kernel.cubin",
-        ]);
+        for output_args in [
+            vec!["-o", "kernel.cubin"],
+            vec!["-o=kernel.cubin"],
+            vec!["--output-file", "kernel.cubin"],
+            vec!["--output-file=kernel.cubin"],
+        ] {
+            let mut args = os_strings(&["-arch=sm_80", "kernel.ptx", "--some-new-flag"]);
+            args.extend(os_strings(&output_args));
 
-        let parsed =
-            match parse_arguments(&args, ".".as_ref(), Language::Cubin, &ptxas::ARGS[..], 3) {
-                CompilerArguments::Ok(parsed) => parsed,
-                other => panic!("Got unexpected parse result: {:?}", other),
-            };
+            let parsed =
+                match parse_arguments(&args, ".".as_ref(), Language::Cubin, &ptxas::ARGS[..], 3) {
+                    CompilerArguments::Ok(parsed) => parsed,
+                    other => panic!("Got unexpected parse result: {:?}", other),
+                };
 
-        assert_eq!(PathBuf::from("kernel.ptx"), parsed.input);
-        assert_eq!(
-            Some(&ArtifactDescriptor {
-                path: PathBuf::from(".").join("kernel.cubin"),
-                optional: false
-            }),
-            parsed.outputs.get("obj")
-        );
+            assert_eq!(PathBuf::from("kernel.ptx"), parsed.input);
+            assert_eq!(
+                Some(&ArtifactDescriptor {
+                    path: PathBuf::from(".").join("kernel.cubin"),
+                    optional: false
+                }),
+                parsed.outputs.get("obj")
+            );
+        }
     }
 }

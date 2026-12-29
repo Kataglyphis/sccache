@@ -14,20 +14,23 @@
 
 use crate::cache::{FileObjectSource, Storage};
 use crate::compiler::args::*;
+use crate::compiler::basedirs::{compile_basedirs, compile_uses_git_root, with_worktree_roots};
 use crate::compiler::{
-    CCompileCommand, Cacheable, ColorMode, Compilation, CompileCommand, Compiler,
-    CompilerArguments, CompilerHasher, CompilerKind, CompilerProxy, HashResult, Language,
-    SingleCompileCommand, c::ArtifactDescriptor,
+    CCompileCommand, Cacheable, ColorMode, Compilation, CompileCommand, CompileCommandImpl,
+    Compiler, CompilerArguments, CompilerHasher, CompilerKind, CompilerProxy, DirectCacheType,
+    HashResult, Language, SingleCompileCommand, c::ArtifactDescriptor,
 };
 #[cfg(feature = "dist-client")]
-use crate::compiler::{DistPackagers, OutputsRewriter};
+use crate::compiler::{DistPackagers, NoopOutputsRewriter};
 #[cfg(feature = "dist-client")]
 use crate::dist::pkg;
-#[cfg(feature = "dist-client")]
+use crate::lru_disk_cache::CACHEDIR_TAG_FILE_NAME;
 use crate::lru_disk_cache::{LruCache, Meter};
 use crate::mock_command::{CommandCreatorSync, RunCommand};
-use crate::util::{Digest, fmt_duration_as_secs, hash_all, hash_all_archives, run_input_output};
-use crate::util::{HashToDigest, OsStrExt};
+use crate::util::{
+    Digest, fmt_duration_as_secs, hash_all, hash_all_archives, hash_all_externs, run_input_output,
+};
+use crate::util::{HashToDigest, OsStrExt, env_var_name_matches, strip_basedirs_from_arg};
 use crate::{counted_array, dist};
 use async_trait::async_trait;
 use filetime::FileTime;
@@ -38,13 +41,12 @@ use semver::Version;
 #[cfg(feature = "dist-client")]
 use std::borrow::Borrow;
 use std::borrow::Cow;
-#[cfg(feature = "dist-client")]
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::env::consts::DLL_EXTENSION;
 #[cfg(feature = "dist-client")]
 use std::env::consts::{DLL_PREFIX, EXE_EXTENSION};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::future::Future;
 use std::hash::Hash;
@@ -61,6 +63,8 @@ use std::sync::{Arc, LazyLock};
 use std::time;
 
 use crate::errors::*;
+
+pub(crate) const NO_CRATE_TYPE_PASSED: &str = "No crate-type passed";
 
 #[cfg(feature = "dist-client")]
 const RLIB_PREFIX: &str = "lib";
@@ -81,6 +85,187 @@ const LIBS_DIR: &str = "lib";
 /// Directory in the sysroot containing shared libraries to which rustc is linked.
 #[cfg(windows)]
 const LIBS_DIR: &str = "bin";
+
+/// Entries in `rustlib` that rustc never loads while compiling:
+/// src -> the standard library sources
+/// etc -> the gdb/lldb pretty-printers.
+#[cfg(feature = "dist-client")]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const RUSTLIB_UNUSED_ENTRIES: &[&str] = &["src", "etc"];
+
+/// rustc's `rustlib` directory, from the `--print=target-libdir` output, which
+/// points at `$libdir/rustlib/$target/lib`.
+///
+/// `$libdir` is chosen when rustc is built, so it cannot be assumed to be
+/// [`LIBS_DIR`] for a rustc installed into a shared prefix such as `/usr`.
+#[cfg(feature = "dist-client")]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn rustlib_dir(target_libdir: &Path) -> Option<&Path> {
+    target_libdir.ancestors().nth(2)
+}
+
+/// The entries under `rustlib` that need to end up in a toolchain package.
+#[cfg(feature = "dist-client")]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn needed_rustlib_entries(rustlib_path: &Path) -> Result<Vec<PathBuf>> {
+    let mut entries = vec![];
+    for entry in fs::read_dir(rustlib_path)
+        .with_context(|| format!("Failed to list rustlib dir `{}`", rustlib_path.display()))?
+    {
+        let entry = entry?;
+        if RUSTLIB_UNUSED_ENTRIES
+            .iter()
+            .any(|unused| entry.file_name() == **unused)
+        {
+            continue;
+        }
+        entries.push(entry.path());
+    }
+    entries.sort();
+    Ok(entries)
+}
+
+#[test]
+#[cfg(feature = "dist-client")]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn test_rustlib_dir() {
+    // A self-contained toolchain, as unpacked by rustup.
+    assert_eq!(
+        rustlib_dir(Path::new(
+            "/Users/user/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/lib"
+        )),
+        Some(Path::new(
+            "/Users/user/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib"
+        ))
+    );
+    // A rustc installed into a shared prefix.
+    assert_eq!(
+        rustlib_dir(Path::new("/usr/lib64/rustlib/x86_64-unknown-linux-gnu/lib")),
+        Some(Path::new("/usr/lib64/rustlib"))
+    );
+    assert_eq!(rustlib_dir(Path::new("lib")), None);
+}
+
+#[test]
+#[cfg(feature = "dist-client")]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn test_needed_rustlib_entries() {
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache_test")
+        .tempdir()
+        .unwrap();
+    let rustlib = tempdir.path().join("rustlib");
+    for dir in [
+        "aarch64-unknown-linux-gnu",
+        "wasm32-unknown-unknown",
+        "src",
+        "etc",
+    ] {
+        fs::create_dir_all(rustlib.join(dir)).unwrap();
+    }
+    fs::write(rustlib.join("components"), "rustc\n").unwrap();
+
+    // Every installed target is kept, whichever they are; `src` and `etc` go.
+    assert_eq!(
+        needed_rustlib_entries(&rustlib).unwrap(),
+        vec![
+            rustlib.join("aarch64-unknown-linux-gnu"),
+            rustlib.join("components"),
+            rustlib.join("wasm32-unknown-unknown"),
+        ]
+    );
+}
+
+#[test]
+#[cfg(feature = "dist-client")]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn test_toolchain_package_through_symlinked_libdir() {
+    use crate::dist::pkg::ToolchainPackager;
+    use std::io::Read;
+
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache_test")
+        .tempdir()
+        .unwrap();
+    // `tarify_path` resolves every symlink in the path, so the expectations
+    // below have to be built from a path that has none of its own.
+    let root = tempdir.path().canonicalize().unwrap();
+    let sysroot = root.join("sysroot");
+
+    // A real ELF, so that `add_executable_and_deps` can run ldd against it.
+    // Looked up on PATH rather than hardcoded as /bin/true, since not every
+    // system (e.g. NixOS) has it there.
+    fs::create_dir_all(sysroot.join("bin")).unwrap();
+    let true_bin = which::which("true").expect("`true` not found on PATH");
+    fs::copy(true_bin, sysroot.join("bin/rustc")).unwrap();
+
+    let rustlib = sysroot.join("lib/rustlib");
+    fs::create_dir_all(rustlib.join("fake-target/lib")).unwrap();
+    fs::create_dir_all(rustlib.join("src")).unwrap();
+    fs::write(rustlib.join("fake-target/lib/libstd.so"), []).unwrap();
+    fs::write(rustlib.join("src/lib.rs"), []).unwrap();
+    fs::write(rustlib.join("components"), "rustc\n").unwrap();
+    // The case this guards: rustc reports a libdir reached through a symlink.
+    std::os::unix::fs::symlink("lib", sysroot.join("lib64")).unwrap();
+
+    let pkg = tempdir.path().join("toolchain.tar.gz");
+    Box::new(RustToolchainPackager {
+        sysroot: sysroot.clone(),
+        target_libdir: sysroot.join("lib64/rustlib/fake-target/lib"),
+    })
+    .write_pkg(fs::File::create(&pkg).unwrap())
+    .unwrap();
+
+    let mut buf = vec![];
+    flate2::read::GzDecoder::new(fs::File::open(&pkg).unwrap())
+        .read_to_end(&mut buf)
+        .unwrap();
+    let mut archive = tar::Archive::new(buf.as_slice());
+    let entries: Vec<(PathBuf, Option<PathBuf>)> = archive
+        .entries()
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (
+                e.path().unwrap().into_owned(),
+                e.link_name().unwrap().map(|l| l.into_owned()),
+            )
+        })
+        .collect();
+
+    let tarified = |p: &Path| p.strip_prefix("/").unwrap().to_path_buf();
+    let has = |p: &Path| entries.iter().any(|(name, _)| *name == tarified(p));
+
+    // Contents land under the resolved libdir, not the `lib64` spelling.
+    assert!(has(&rustlib.join("fake-target/lib/libstd.so")));
+    assert!(has(&rustlib.join("components")));
+    assert!(has(&sysroot.join("bin/rustc")));
+    // ... and `lib64` is recorded as a symlink, so both spellings resolve on
+    // the server.
+    assert!(entries.iter().any(|(name, link)| {
+        *name == tarified(&sysroot.join("lib64")) && link.as_deref() == Some(&sysroot.join("lib"))
+    }));
+    // `rustlib/src` is still excluded.
+    assert!(!has(&rustlib.join("src/lib.rs")));
+}
 
 /// A struct on which to hang a `Compiler` impl.
 #[derive(Debug, Clone)]
@@ -109,8 +294,13 @@ pub struct Rust {
     version: String,
     /// The path to the rustc sysroot.
     sysroot: PathBuf,
+    /// The `--print=target-libdir` of this rustc, i.e. `$libdir/rustlib/$target/lib`.
+    #[cfg(feature = "dist-client")]
+    target_libdir: PathBuf,
     /// The digests of all the shared libraries in rustc's $sysroot/lib (or /bin on Windows).
     compiler_shlibs_digests: Vec<String>,
+    /// The custom dist toolchain archive for this rustc, if configured.
+    dist_archive: Option<PathBuf>,
     /// A shared, caching reader for rlib dependencies
     #[cfg(feature = "dist-client")]
     rlib_dep_reader: Option<Arc<RlibDepReader>>,
@@ -127,8 +317,13 @@ pub struct RustHasher {
     version: String,
     /// The path to the rustc sysroot.
     sysroot: PathBuf,
+    /// The `--print=target-libdir` of this rustc, i.e. `$libdir/rustlib/$target/lib`.
+    #[cfg(feature = "dist-client")]
+    target_libdir: PathBuf,
     /// The digests of all the shared libraries in rustc's $sysroot/lib (or /bin on Windows).
     compiler_shlibs_digests: Vec<String>,
+    /// The custom dist toolchain archive for this rustc, if configured.
+    dist_archive: Option<PathBuf>,
     /// A shared, caching reader for rlib dependencies
     #[cfg(feature = "dist-client")]
     rlib_dep_reader: Option<Arc<RlibDepReader>>,
@@ -160,16 +355,6 @@ pub struct ParsedArguments {
     crate_types: CrateTypes,
     /// If dependency info is being emitted, the name of the dep info file.
     dep_info: Option<PathBuf>,
-    /// If profile info is being emitted, the path of the profile.
-    ///
-    /// This could be filled while `-Cprofile-use` been enabled.
-    ///
-    /// We need to add the profile into our outputs to enable distributed compilation.
-    /// We don't need to track `profile-generate` since it's users work to make sure
-    /// the `profdata` been generated from profraw files.
-    ///
-    /// For more information, see https://doc.rust-lang.org/rustc/profile-guided-optimization.html
-    profile: Option<PathBuf>,
     /// If `-Z profile` has been enabled, we will use a GCC-compatible, gcov-based
     /// coverage implementation.
     ///
@@ -189,6 +374,8 @@ pub struct ParsedArguments {
     has_json: bool,
     /// A `--target` parameter that specifies a path to a JSON file.
     target_json: Option<PathBuf>,
+    /// The linker of a proc-macro crate, whose contents are hashed.
+    linker: Option<PathBuf>,
 }
 
 /// A struct on which to hang a `Compilation` impl.
@@ -200,6 +387,9 @@ pub struct RustCompilation {
     host: String,
     /// The sysroot for this rustc
     sysroot: PathBuf,
+    /// The `--print=target-libdir` of this rustc, i.e. `$libdir/rustlib/$target/lib`.
+    #[cfg(feature = "dist-client")]
+    target_libdir: PathBuf,
     /// A shared, caching reader for rlib dependencies
     #[cfg(feature = "dist-client")]
     rlib_dep_reader: Option<Arc<RlibDepReader>>,
@@ -215,8 +405,6 @@ pub struct RustCompilation {
     crate_name: String,
     /// The crate types that will be generated
     crate_types: CrateTypes,
-    /// If dependency info is being emitted, the name of the dep info file.
-    dep_info: Option<PathBuf>,
     /// The current working directory
     cwd: PathBuf,
     /// The environment variables
@@ -228,6 +416,7 @@ pub struct RustCompilation {
 pub struct CrateTypes {
     rlib: bool,
     staticlib: bool,
+    proc_macro: bool,
 }
 
 /// Emit types that we will cache.
@@ -235,9 +424,11 @@ static ALLOWED_EMIT: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| ["link", "metadata", "dep-info"].iter().copied().collect());
 
 /// Version number for cache key.
-const CACHE_VERSION: &[u8] = b"6";
+const CACHE_VERSION: &[u8] = b"7";
 
-/// Get absolute paths for all source files and env-deps listed in rustc's dep-info output.
+/// Run `rustc --emit=dep-info` to get the list of source files and env-deps.
+///
+/// Also returns the dep-info text, from which the dep-info output is written.
 async fn get_source_files_and_env_deps<T>(
     creator: &T,
     crate_name: &str,
@@ -246,7 +437,7 @@ async fn get_source_files_and_env_deps<T>(
     cwd: &Path,
     env_vars: &[(OsString, OsString)],
     pool: &tokio::runtime::Handle,
-) -> Result<(Vec<PathBuf>, Vec<(OsString, OsString)>)>
+) -> Result<(Vec<PathBuf>, Vec<(OsString, Option<OsString>)>, String)>
 where
     T: CommandCreatorSync,
 {
@@ -257,14 +448,20 @@ where
         .tempdir()
         .context("Failed to create temp dir")?;
     let dep_file = temp_dir.path().join("deps.d");
-    let mut cmd = creator.clone().new_command_sync(executable);
-    cmd.args(arguments)
-        .args(&["--emit", "dep-info"])
-        .arg("-o")
-        .arg(&dep_file)
-        .env_clear()
-        .envs(env_vars.to_vec())
-        .current_dir(cwd);
+    let mut dep_info_arguments = arguments.to_vec();
+    dep_info_arguments.extend([
+        OsString::from("--emit"),
+        OsString::from("dep-info"),
+        OsString::from("-o"),
+        dep_file.clone().into_os_string(),
+    ]);
+    // The response file lives until rustc has run, see `arguments_for_spawn`.
+    let (dep_info_arguments, _response_file) =
+        arguments_for_spawn(executable, &dep_info_arguments, COMMAND_LINE_LIMIT)?;
+    let mut cmd = creator
+        .clone()
+        .new_command_with_env(executable, env_vars.iter().cloned());
+    cmd.args(&dep_info_arguments).current_dir(cwd);
     trace!("[{}]: get dep-info: {:?}", crate_name, cmd);
     // Output of command is in file under dep_file, so we ignore stdout&stderr
     let _dep_info = run_input_output(cmd, None).await?;
@@ -278,7 +475,7 @@ where
         })
         .await?;
 
-    parsed.map(move |(files, env_deps)| {
+    parsed.map(move |(files, env_deps, dep_info)| {
         trace!(
             "[{}]: got {} source files and {} env-deps from dep-info in {}",
             crate_name,
@@ -288,13 +485,189 @@ where
         );
         // Just to make sure we capture temp_dir.
         drop(temp_dir);
-        (files, env_deps)
+        (files, env_deps, dep_info)
     })
 }
 
-/// Parse dependency info from `file` and return a Vec of files mentioned.
-/// Treat paths as relative to `cwd`.
-fn parse_dep_file<T, U>(file: T, cwd: U) -> Result<(Vec<PathBuf>, Vec<(OsString, OsString)>)>
+/// What the `rustc --emit=dep-info` and `rustc --print file-names` runs found,
+/// kept so that a later compile with the same inputs can skip them: the first
+/// parses and expands the whole crate, and was most of the work of a cache hit.
+#[derive(Clone, Debug)]
+struct RememberedDepInfo {
+    inputs: DepInfoInputs,
+    source_files: Vec<PathBuf>,
+    source_hashes: Vec<String>,
+    env_deps: Vec<(OsString, Option<OsString>)>,
+    dep_info: String,
+    outputs: Vec<String>,
+}
+
+/// The hashes of the externs, static libraries and target spec of a crate.
+type DepInfoInputs = (Vec<String>, Vec<String>, Vec<String>);
+
+impl RememberedDepInfo {
+    /// Whether the crate is still built against the same inputs, and its
+    /// source files still have the same contents.
+    async fn is_current(&self, inputs: &DepInfoInputs, pool: &tokio::runtime::Handle) -> bool {
+        self.inputs == *inputs
+            && hash_all(&self.source_files, pool)
+                .await
+                .is_ok_and(|hashes| hashes == self.source_hashes)
+    }
+}
+
+/// [`RememberedDepInfo`] by [`dep_info_key`], least recently used first out.
+static REMEMBERED_DEP_INFO: LazyLock<
+    std::sync::Mutex<LruCache<String, RememberedDepInfo, RandomState, RememberedDepInfoSize>>,
+> = LazyLock::new(|| {
+    std::sync::Mutex::new(LruCache::with_meter(
+        REMEMBERED_DEP_INFO_CAPACITY,
+        RememberedDepInfoSize,
+    ))
+});
+
+/// Bound on [`REMEMBERED_DEP_INFO`] in bytes. A long-lived server otherwise keeps
+/// every key a changing environment produces, each with its full dep-info text.
+const REMEMBERED_DEP_INFO_CAPACITY: u64 = 64 * 1024 * 1024;
+
+/// Sizes a remembered entry by the data it holds. The dep-info text is most of
+/// it; paths, hashes and environment entries add to it.
+struct RememberedDepInfoSize;
+
+impl Meter<String, RememberedDepInfo> for RememberedDepInfoSize {
+    type Measure = usize;
+    fn measure<Q: ?Sized>(&self, _key: &Q, value: &RememberedDepInfo) -> usize
+    where
+        String: std::borrow::Borrow<Q>,
+    {
+        use std::mem;
+
+        // The key (a hex digest) and the struct itself.
+        const OVERHEAD: usize = 256;
+        let (externs, libs, target) = &value.inputs;
+        // Each entry also costs its own header in the Vec, as DepsSize counts the strings of a Vec.
+        let strings = |items: &[String]| {
+            items
+                .iter()
+                .map(|item| mem::size_of::<String>() + item.len())
+                .sum::<usize>()
+        };
+        OVERHEAD
+            + value.dep_info.len()
+            + value
+                .source_files
+                .iter()
+                .map(|path| mem::size_of::<PathBuf>() + path.as_os_str().len())
+                .sum::<usize>()
+            + strings(&value.source_hashes)
+            + strings(&value.outputs)
+            + strings(externs)
+            + strings(libs)
+            + strings(target)
+            + value
+                .env_deps
+                .iter()
+                .map(|(var, val)| {
+                    mem::size_of::<(OsString, Option<OsString>)>()
+                        + var.len()
+                        + val.as_ref().map_or(0, |val| val.len())
+                })
+                .sum::<usize>()
+    }
+}
+
+/// Environment variables left out of [`dep_info_key`]: they hold jobserver
+/// file descriptors, which change on every build.
+const DEP_INFO_KEY_IGNORED_ENV: &[&str] = &["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"];
+
+/// Everything the dep-info and file-names runs get besides the files they
+/// read. The whole environment is included, not just what the cache key uses,
+/// since a proc macro could pick the files it reads from any variable. The
+/// [`DepInfoInputs`] are not, so that rustc does not have to wait for them when
+/// there is nothing to reuse.
+fn dep_info_key(
+    compiler_shlibs_digests: &[String],
+    version: &str,
+    arguments: &[OsString],
+    cwd: &Path,
+    env_vars: &[(OsString, OsString)],
+) -> String {
+    let mut m = Digest::new();
+    m.update(b"rust-dep-info-1");
+    for d in compiler_shlibs_digests {
+        m.update(d.as_bytes());
+    }
+    m.delimiter(b"version");
+    m.update(version.as_bytes());
+    m.delimiter(b"arguments");
+    for arg in arguments {
+        arg.hash(&mut HashToDigest { digest: &mut m });
+    }
+    m.delimiter(b"cwd");
+    // Hash the raw bytes with a length prefix. `Path`'s own Hash skips the
+    // separators, so `crates/payments/auth` and `cratespaym/ent/sauth` would collide.
+    cwd.as_os_str().hash(&mut HashToDigest { digest: &mut m });
+    m.delimiter(b"env");
+    let mut env_vars: Vec<_> = env_vars
+        .iter()
+        .filter(|(var, _)| !DEP_INFO_KEY_IGNORED_ENV.iter().any(|v| var == v))
+        .collect();
+    env_vars.sort();
+    for (var, val) in env_vars {
+        var.hash(&mut HashToDigest { digest: &mut m });
+        val.hash(&mut HashToDigest { digest: &mut m });
+    }
+    m.finish()
+}
+
+fn remembered_dep_info(key: &str) -> Option<RememberedDepInfo> {
+    REMEMBERED_DEP_INFO
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .cloned()
+}
+
+type SourcesAndEnvDeps = (
+    Vec<PathBuf>,
+    Vec<String>,
+    Vec<(OsString, Option<OsString>)>,
+    String,
+);
+
+fn remember_dep_info(
+    key: String,
+    inputs: DepInfoInputs,
+    (source_files, source_hashes, env_deps, dep_info): &SourcesAndEnvDeps,
+    outputs: &[String],
+) {
+    // Their values are not in the key, so they could change on reuse.
+    if env_deps
+        .iter()
+        .any(|(var, _)| DEP_INFO_KEY_IGNORED_ENV.iter().any(|v| var == v))
+    {
+        return;
+    }
+    let dep_info = RememberedDepInfo {
+        inputs,
+        source_files: source_files.clone(),
+        source_hashes: source_hashes.clone(),
+        env_deps: env_deps.clone(),
+        dep_info: dep_info.clone(),
+        outputs: outputs.to_vec(),
+    };
+    let mut remembered = REMEMBERED_DEP_INFO
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    remembered.insert(key, dep_info);
+}
+
+/// Parse dependency info from `file` and return a Vec of files mentioned, the env-deps,
+/// and the raw text. Treat paths as relative to `cwd`.
+fn parse_dep_file<T, U>(
+    file: T,
+    cwd: U,
+) -> Result<(Vec<PathBuf>, Vec<(OsString, Option<OsString>)>, String)>
 where
     T: AsRef<Path>,
     U: AsRef<Path>,
@@ -302,7 +675,7 @@ where
     let mut f = fs::File::open(file.as_ref())?;
     let mut deps = String::new();
     f.read_to_string(&mut deps)?;
-    Ok((parse_dep_info(&deps, cwd), parse_env_dep_info(&deps)))
+    Ok((parse_dep_info(&deps, cwd), parse_env_dep_info(&deps), deps))
 }
 
 fn parse_dep_info<T>(dep_info: &str, cwd: T) -> Vec<PathBuf>
@@ -356,18 +729,115 @@ where
     deps
 }
 
-fn parse_env_dep_info(dep_info: &str) -> Vec<(OsString, OsString)> {
+/// The value is `None` for a variable that was unset, which rustc writes as `NAME`
+/// rather than `NAME=` for one set to the empty string.
+fn parse_env_dep_info(dep_info: &str) -> Vec<(OsString, Option<OsString>)> {
     let mut env_deps = Vec::new();
     for line in dep_info.lines() {
         if let Some(env_dep) = line.strip_prefix("# env-dep:") {
             let mut split = env_dep.splitn(2, '=');
             match (split.next(), split.next()) {
-                (Some(var), Some(val)) => env_deps.push((var.into(), val.into())),
-                _ => env_deps.push((env_dep.into(), "".into())),
+                (Some(var), Some(val)) => {
+                    env_deps.push((
+                        unescape_dep_env(var).into(),
+                        Some(unescape_dep_env(val).into()),
+                    ));
+                }
+                _ => env_deps.push((unescape_dep_env(env_dep).into(), None)),
             }
         }
     }
     env_deps
+}
+
+/// Undo rustc's escaping of `\`, newlines and carriage returns
+/// in env-dep names and values.
+fn unescape_dep_env(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some(c) => out.push(c),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Rewrite the dep-info of a `--emit dep-info -o <file>` invocation
+/// into one with a rule per `targets`.
+///
+/// The dep-info-only invocation has a single rule, naming `<file>`.
+/// It is replaced by one rule per `targets`, with the same prerequisites;
+/// the rest is kept verbatim.
+///
+/// Like rustc, targets are unescaped and prerequisites have spaces escaped. See
+/// <https://github.com/rust-lang/rust/blob/1d81eb4ad9cd207e3e638bd32b17ec4fce8412a6/compiler/rustc_interface/src/passes.rs#L712-L726>
+///
+/// `extra_prerequisites` are added to every rule, each with a phony rule.
+fn dep_info_with_targets<'a>(
+    dep_info: &str,
+    targets: impl IntoIterator<Item = &'a Path>,
+    extra_prerequisites: impl IntoIterator<Item = &'a Path>,
+) -> Result<String> {
+    if dep_info.trim().is_empty() {
+        bail!("dep-info written by rustc is empty");
+    }
+    let (rule, rest) = dep_info.split_once('\n').unwrap_or((dep_info, ""));
+    let (prerequisites, rest) = match rule.split_once(": ") {
+        Some((_, prerequisites)) => (prerequisites.to_owned(), rest),
+        // With -Zdep-info-omit-d-target, the dep-info-only invocation has no
+        // output to name, so rustc writes only the phony rules of the prerequisites.
+        None if rule.ends_with(':') => {
+            let prerequisites = dep_info
+                .lines()
+                .map_while(|line| line.strip_suffix(':'))
+                .collect::<Vec<_>>()
+                .join(" ");
+            (prerequisites, dep_info)
+        }
+        None => {
+            // Show what rustc wrote, so a format change can be diagnosed from the error alone.
+            const MAX_LEN: usize = 200;
+            let first_line = match rule.char_indices().nth(MAX_LEN) {
+                Some((i, _)) => format!("{}...", &rule[..i]),
+                None => rule.to_owned(),
+            };
+            bail!(
+                "dep-info does not start with a `<target>: <prerequisites>` rule; \
+                 its first line is {first_line:?}"
+            )
+        }
+    };
+    let extra_prerequisites = extra_prerequisites
+        .into_iter()
+        .map(|p| p.to_string_lossy().replace(' ', "\\ "))
+        .collect::<Vec<_>>();
+    let prerequisites = extra_prerequisites
+        .iter()
+        .map(String::as_str)
+        .chain((!prerequisites.is_empty()).then_some(prerequisites.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut out = String::new();
+    for target in targets {
+        out.push_str(&target.to_string_lossy());
+        out.push_str(": ");
+        out.push_str(&prerequisites);
+        out.push_str("\n\n");
+    }
+    for prerequisite in &extra_prerequisites {
+        out.push_str(prerequisite);
+        out.push_str(":\n");
+    }
+    out.push_str(rest.strip_prefix('\n').unwrap_or(rest));
+    Ok(out)
 }
 
 /// Run `rustc --print file-names` to get the outputs of compilation.
@@ -381,22 +851,28 @@ async fn get_compiler_outputs<T>(
 where
     T: Clone + CommandCreatorSync,
 {
-    let mut cmd = creator.clone().new_command_sync(executable);
-    cmd.args(&arguments)
-        .args(&["--print", "file-names"])
-        .env_clear()
-        .envs(env_vars.to_vec())
-        .current_dir(cwd);
-    if log_enabled!(Trace) {
-        trace!("get_compiler_outputs: {:?}", cmd);
-    }
+    let start = time::Instant::now();
+    let mut arguments = arguments;
+    arguments.extend([OsString::from("--print"), OsString::from("file-names")]);
+    // The response file lives until rustc has run, see `arguments_for_spawn`.
+    let (arguments, _response_file) =
+        arguments_for_spawn(executable, &arguments, COMMAND_LINE_LIMIT)?;
+    let mut cmd = creator
+        .clone()
+        .new_command_with_env(executable, env_vars.iter().cloned());
+    cmd.args(&arguments).current_dir(cwd);
+    trace!("get_compiler_outputs: {:?}", cmd);
     let outputs = run_input_output(cmd, None).await?;
 
     let outstr = String::from_utf8(outputs.stdout).context("Error parsing rustc output")?;
-    if log_enabled!(Trace) {
-        trace!("get_compiler_outputs: {:?}", outstr);
-    }
-    Ok(outstr.lines().map(|l| l.to_owned()).collect())
+    let outputs = outstr.lines().map(|l| l.to_owned()).collect::<Vec<_>>();
+    trace!(
+        "get_compiler_outputs: got {} outputs in {}: {:?}",
+        outputs.len(),
+        fmt_duration_as_secs(&start.elapsed()),
+        outstr,
+    );
+    Ok(outputs)
 }
 
 impl Rust {
@@ -422,17 +898,20 @@ impl Rust {
             .to_string();
 
         // it's fine to use the `executable` directly no matter if proxied or not
-        let mut cmd = creator.new_command_sync(&executable);
+        let mut cmd = creator.new_command_with_env(&executable, env_vars.iter().cloned());
         cmd.stdout(process::Stdio::piped())
             .stderr(process::Stdio::null())
             .arg("--print=sysroot")
-            .env_clear()
-            .envs(env_vars.to_vec());
+            .arg("--print=target-libdir");
+        let hashed_archive = dist_archive.clone();
         let sysroot_and_libs = async move {
             let output = run_input_output(cmd, None).await?;
             //debug!("output.and_then: {}", output);
             let outstr = String::from_utf8(output.stdout).context("Error parsing sysroot")?;
-            let sysroot = PathBuf::from(outstr.trim_end());
+            let mut lines = outstr.lines();
+            let sysroot = PathBuf::from(lines.next().context("rustc didn't print a sysroot")?);
+            let target_libdir =
+                PathBuf::from(lines.next().context("rustc didn't print a target-libdir")?);
             let libs_path = sysroot.join(LIBS_DIR);
             let mut libs = fs::read_dir(&libs_path)
                 .with_context(|| format!("Failed to list rustc sysroot: `{:?}`", libs_path))?
@@ -451,12 +930,12 @@ impl Rust {
                     })
                 })
                 .collect::<Vec<_>>();
-            if let Some(path) = dist_archive {
+            if let Some(path) = hashed_archive {
                 trace!("Hashing {:?} along with rustc libs.", path);
                 libs.push(path);
             }
             libs.sort();
-            Result::Ok((sysroot, libs))
+            Result::Ok((sysroot, target_libdir, libs))
         };
 
         #[cfg(feature = "dist-client")]
@@ -469,7 +948,7 @@ impl Rust {
                     .map_err(anyhow::Error::from)
             };
 
-            let ((sysroot, libs), rlib_dep_reader) =
+            let ((sysroot, target_libdir, libs), rlib_dep_reader) =
                 futures::future::try_join(sysroot_and_libs, rlib_dep_reader).await?;
 
             let rlib_dep_reader = match rlib_dep_reader {
@@ -487,20 +966,23 @@ impl Rust {
                 host,
                 version: rustc_verbose_version.to_string(),
                 sysroot,
+                target_libdir,
                 compiler_shlibs_digests: digests,
+                dist_archive,
                 rlib_dep_reader,
             })
         }
 
         #[cfg(not(feature = "dist-client"))]
         {
-            let (sysroot, libs) = sysroot_and_libs.await?;
+            let (sysroot, _target_libdir, libs) = sysroot_and_libs.await?;
             hash_all(&libs, &pool).await.map(move |digests| Rust {
                 executable,
                 host,
                 version: rustc_verbose_version.to_string(),
                 sysroot,
                 compiler_shlibs_digests: digests,
+                dist_archive,
             })
         }
     }
@@ -517,6 +999,7 @@ where
     fn get_toolchain_packager(&self) -> Box<dyn pkg::ToolchainPackager> {
         Box::new(RustToolchainPackager {
             sysroot: self.sysroot.clone(),
+            target_libdir: self.target_libdir.clone(),
         })
     }
     /// Parse `arguments` as rustc command-line arguments, determine if
@@ -534,15 +1017,18 @@ where
         &self,
         arguments: &[OsString],
         cwd: &Path,
-        _env_vars: &[(OsString, OsString)],
+        env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<Box<dyn CompilerHasher<T> + 'static>> {
-        match parse_arguments(arguments, cwd) {
+        match parse_arguments(arguments, cwd, env_vars, &self.host) {
             CompilerArguments::Ok(args) => CompilerArguments::Ok(Box::new(RustHasher {
                 executable: self.executable.clone(), // if rustup exists, this must already contain the true resolved compiler path
                 host: self.host.clone(),
                 version: self.version.clone(),
                 sysroot: self.sysroot.clone(),
+                #[cfg(feature = "dist-client")]
+                target_libdir: self.target_libdir.clone(),
                 compiler_shlibs_digests: self.compiler_shlibs_digests.clone(),
+                dist_archive: self.dist_archive.clone(),
                 #[cfg(feature = "dist-client")]
                 rlib_dep_reader: self.rlib_dep_reader.clone(),
                 parsed_args: args,
@@ -569,12 +1055,8 @@ where
         cwd: PathBuf,
         env: &[(OsString, OsString)],
     ) -> Pin<Box<dyn Future<Output = Result<(PathBuf, FileTime)>> + Send>> {
-        let mut child = creator.new_command_sync(&self.proxy_executable);
-        child
-            .current_dir(&cwd)
-            .env_clear()
-            .envs(env.to_vec())
-            .args(&["which", "rustc"]);
+        let mut child = creator.new_command_with_env(&self.proxy_executable, env.iter().cloned());
+        child.current_dir(&cwd).args(&["which", "rustc"]);
 
         Box::pin(async move {
             let output = run_input_output(child, None)
@@ -652,8 +1134,8 @@ impl RustupProxy {
         // `rustc +stable` returns retcode 1 (!=0) if it is installed via i.e. rpm packages
 
         // verify rustc is proxy
-        let mut child = creator.new_command_sync(compiler_executable);
-        child.env_clear().envs(env.to_vec()).args(&["+stable"]);
+        let mut child = creator.new_command_with_env(compiler_executable, env.iter().cloned());
+        child.args(&["+stable"]);
         let state = run_input_output(child, None).await.map(move |output| {
             if output.status.success() {
                 trace!("proxy: Found a compiler proxy managed by rustup");
@@ -715,8 +1197,9 @@ impl RustupProxy {
             Ok(ProxyPath::None) => Ok(Ok(None)),
             Ok(ProxyPath::Candidate(proxy_executable)) => {
                 // verify the candidate is a rustup
-                let mut child = creator.new_command_sync(&proxy_executable);
-                child.env_clear().envs(env.to_vec()).args(&["--version"]);
+                let mut child =
+                    creator.new_command_with_env(&proxy_executable, env.iter().cloned());
+                child.args(&["--version"]);
                 let rustup_candidate_check = run_input_output(child, None).await?;
 
                 let stdout = String::from_utf8(rustup_candidate_check.stdout)
@@ -807,15 +1290,14 @@ impl IntoArg for ArgCrateTypes {
 
 #[derive(Clone, Debug, PartialEq)]
 struct ArgLinkLibrary {
-    kind: String,
+    kind: Option<String>,
     name: String,
 }
 impl FromArg for ArgLinkLibrary {
     fn process(arg: OsString) -> ArgParseResult<Self> {
         let (kind, name) = match split_os_string_arg(arg, "=")? {
-            (kind, Some(name)) => (kind, name),
-            // If no kind is specified, the default is dylib.
-            (name, None) => ("dylib".to_owned(), name),
+            (kind, Some(name)) => (Some(kind), name),
+            (name, None) => (None, name),
         };
         Ok(ArgLinkLibrary { kind, name })
     }
@@ -823,11 +1305,19 @@ impl FromArg for ArgLinkLibrary {
 impl IntoArg for ArgLinkLibrary {
     fn into_arg_os_string(self) -> OsString {
         let ArgLinkLibrary { kind, name } = self;
-        make_os_string!(kind, "=", name)
+        if let Some(kind) = kind {
+            make_os_string!(kind, "=", name)
+        } else {
+            make_os_string!(name)
+        }
     }
     fn into_arg_string(self, _transformer: PathTransformerFn<'_>) -> ArgToStringResult {
         let ArgLinkLibrary { kind, name } = self;
-        Ok(format!("{}={}", kind, name))
+        if let Some(kind) = kind {
+            Ok(format!("{}={}", kind, name))
+        } else {
+            Ok(name)
+        }
     }
 }
 
@@ -923,28 +1413,39 @@ impl IntoArg for ArgUnstable {
 #[derive(Clone, Debug, PartialEq)]
 struct ArgExtern {
     name: String,
-    path: PathBuf,
+    /// `None` for `proc_macro`, which comes from the sysroot.
+    path: Option<PathBuf>,
 }
 impl FromArg for ArgExtern {
     fn process(arg: OsString) -> ArgParseResult<Self> {
-        if let (name, Some(path)) = split_os_string_arg(arg, "=")? {
-            Ok(ArgExtern {
+        match split_os_string_arg(arg, "=")? {
+            (name, Some(path)) => Ok(ArgExtern {
                 name,
-                path: path.into(),
-            })
-        } else {
-            Err(ArgParseError::Other("no path for extern"))
+                path: Some(path.into()),
+            }),
+            (name, None) if name == "proc_macro" => Ok(ArgExtern { name, path: None }),
+            _ => Err(ArgParseError::Other("no path for extern")),
         }
     }
 }
 impl IntoArg for ArgExtern {
     fn into_arg_os_string(self) -> OsString {
-        let ArgExtern { name, path } = self;
-        make_os_string!(name, "=", path)
+        match self {
+            ArgExtern {
+                name,
+                path: Some(path),
+            } => make_os_string!(name, "=", path),
+            ArgExtern { name, path: None } => name.into(),
+        }
     }
     fn into_arg_string(self, transformer: PathTransformerFn<'_>) -> ArgToStringResult {
-        let ArgExtern { name, path } = self;
-        Ok(format!("{}={}", name, path.into_arg_string(transformer)?))
+        Ok(match self {
+            ArgExtern {
+                name,
+                path: Some(path),
+            } => format!("{}={}", name, path.into_arg_string(transformer)?),
+            ArgExtern { name, path: None } => name,
+        })
     }
 }
 
@@ -1117,7 +1618,145 @@ impl Iterator for ExpandResponseFile<'_> {
     }
 }
 
-fn parse_arguments(arguments: &[OsString], cwd: &Path) -> CompilerArguments<ParsedArguments> {
+/// Windows takes 32,767 characters with the nul (os error 206); this leaves some room.
+#[cfg(windows)]
+const COMMAND_LINE_LIMIT: Option<usize> = Some(32_000);
+
+/// Unix's `ARG_MAX` is megabytes, far above what a rustc command line reaches.
+#[cfg(not(windows))]
+const COMMAND_LINE_LIMIT: Option<usize> = None;
+
+/// An upper bound: every `\` and `"` counts as escaped, which overcounts paths a lot.
+fn command_line_len(executable: &Path, arguments: &[OsString]) -> usize {
+    let len = |arg: &OsStr| {
+        let bytes = arg.as_encoded_bytes();
+        bytes.len() + 3 + bytes.iter().filter(|b| matches!(b, b'"' | b'\\')).count()
+    };
+    len(executable.as_os_str()) + arguments.iter().map(|arg| len(arg)).sum::<usize>()
+}
+
+/// A response file rustc reads `arguments` back from unchanged, if any: rustc trims and
+/// skips empty lines and does not expand `@file` inside one.
+fn response_file_contents(arguments: &[OsString]) -> Option<String> {
+    let mut contents = String::new();
+    for arg in arguments {
+        let arg = arg.to_str()?;
+        if arg.starts_with('@') {
+            return None;
+        }
+        contents.push_str(arg);
+        contents.push('\n');
+    }
+    (split_rust_response_file_args(&contents) == arguments).then_some(contents)
+}
+
+/// Like cargo, passes a command line too long to spawn as one `@file`, which must live
+/// until rustc has run. Arguments a response file would change are left as they are.
+fn arguments_for_spawn(
+    executable: &Path,
+    arguments: &[OsString],
+    limit: Option<usize>,
+) -> Result<(Vec<OsString>, Option<tempfile::NamedTempFile>)> {
+    let len = command_line_len(executable, arguments);
+    if !matches!(limit, Some(limit) if len > limit) {
+        return Ok((arguments.to_vec(), None));
+    }
+    let Some(contents) = response_file_contents(arguments) else {
+        warn!(
+            "a command line of {len} characters is too long for this platform, and holds an \
+             argument no response file can pass to rustc"
+        );
+        return Ok((arguments.to_vec(), None));
+    };
+    use std::io::Write;
+    let mut file = tempfile::Builder::new()
+        .prefix("sccache-args")
+        .suffix(".rsp")
+        .tempfile()
+        .context("Failed to create a response file")?;
+    file.write_all(contents.as_bytes())
+        .and_then(|()| file.flush())
+        .context("Failed to write a response file")?;
+    debug!(
+        "a command line of {len} characters is too long for this platform: rustc reads its \
+         {} arguments from {}",
+        arguments.len(),
+        file.path().display()
+    );
+    let mut arg = OsString::from("@");
+    arg.push(file.path());
+    Ok((vec![arg], Some(file)))
+}
+
+/// Keeps the response file of [`arguments_for_spawn`] until the compile has run.
+struct WithResponseFile<C> {
+    inner: C,
+    _response_file: Option<tempfile::NamedTempFile>,
+}
+
+#[async_trait]
+impl<C: CompileCommandImpl> CompileCommandImpl for WithResponseFile<C> {
+    fn get_executable(&self) -> PathBuf {
+        self.inner.get_executable()
+    }
+    fn get_arguments(&self) -> Vec<OsString> {
+        self.inner.get_arguments()
+    }
+    fn get_env_vars(&self) -> Vec<(OsString, OsString)> {
+        self.inner.get_env_vars()
+    }
+    fn get_cwd(&self) -> PathBuf {
+        self.inner.get_cwd()
+    }
+
+    async fn execute<T>(
+        &self,
+        service: &crate::server::SccacheService<T>,
+        creator: &T,
+    ) -> Result<process::Output>
+    where
+        T: CommandCreatorSync,
+    {
+        self.inner.execute(service, creator).await
+    }
+}
+
+fn is_incremental_arg(arg: &Argument<ArgData>) -> bool {
+    matches!(arg.get_data(), Some(CodeGen(ArgCodegen { opt, .. })) if opt == "incremental")
+}
+
+/// `SCCACHE_CACHE_PROC_MACROS=1`: proc-macro crates are cached, though rustc links them.
+fn cache_proc_macros(env_vars: &[(OsString, OsString)]) -> bool {
+    env_vars
+        .iter()
+        .any(|(k, v)| env_var_name_matches(k, "SCCACHE_CACHE_PROC_MACROS") && v == "1")
+}
+
+/// The linker rustc runs for a proc-macro, built for its `host`, when `-C linker` isn't
+/// passed. With MSVC, rustc finds `link.exe` in the Visual Studio installation rather
+/// than on `PATH`, so there is none.
+fn default_linker(host: &str) -> Option<&'static str> {
+    if host.ends_with("-msvc") {
+        None
+    } else {
+        Some("cc")
+    }
+}
+
+/// `SCCACHE_ALLOW_INCREMENTAL=cache`; with `1` incremental compiles only go uncached.
+fn cache_incremental(env_vars: &[(OsString, OsString)]) -> bool {
+    env_vars
+        .iter()
+        .any(|(k, v)| env_var_name_matches(k, "SCCACHE_ALLOW_INCREMENTAL") && v == "cache")
+}
+
+/// `host` is rustc's host triple.
+fn parse_arguments(
+    arguments: &[OsString],
+    cwd: &Path,
+    env_vars: &[(OsString, OsString)],
+    host: &str,
+) -> CompilerArguments<ParsedArguments> {
     let mut args = vec![];
 
     let mut emit: Option<HashSet<String>> = None;
@@ -1127,15 +1766,18 @@ fn parse_arguments(arguments: &[OsString], cwd: &Path) -> CompilerArguments<Pars
     let mut crate_types = CrateTypes {
         rlib: false,
         staticlib: false,
+        proc_macro: false,
     };
     let mut extra_filename = None;
+    let mut linker = None;
+    let mut unbundled_library = None;
+    let mut link_arg = None;
     let mut externs = vec![];
     let mut crate_link_paths = vec![];
     let mut static_lib_names = vec![];
     let mut static_link_paths: Vec<PathBuf> = vec![];
     let mut color_mode = ColorMode::Auto;
     let mut has_json = false;
-    let mut profile = None;
     let mut gcno = false;
     let mut target_json = None;
 
@@ -1153,8 +1795,19 @@ fn parse_arguments(arguments: &[OsString], cwd: &Path) -> CompilerArguments<Pars
                 return CompilerArguments::NotCompilation;
             }
             Some(LinkLibrary(ArgLinkLibrary { kind, name })) => {
-                if kind == "static" {
+                // Link modifiers follow the kind (e.g. `static:+bundle`), and `-bundle` libraries
+                // aren't copied into the rlib, so they don't change the output.
+                // Libraries without a kind are never bundled.
+                let bundled_static = kind.as_deref().is_some_and(|kind| {
+                    matches!(
+                        kind.split_once(':').unwrap_or((kind, "")),
+                        ("static", modifiers) if !modifiers.split(',').any(|m| m == "-bundle")
+                    )
+                });
+                if bundled_static {
                     static_lib_names.push(name.to_owned());
+                } else {
+                    unbundled_library = Some(name.to_owned());
                 }
             }
             Some(LinkPath(ArgLinkPath { kind, path })) => {
@@ -1181,8 +1834,13 @@ fn parse_arguments(arguments: &[OsString], cwd: &Path) -> CompilerArguments<Pars
             })) => {
                 // We can't cache non-rlib/staticlib crates, because rustc invokes the
                 // system linker to link them, and we don't know about all the linker inputs.
-                if !others.is_empty() {
-                    let others: Vec<&str> = others.iter().map(String::as_str).collect();
+                // Proc-macros are the exception, when opted in: they only run in rustc.
+                if others.len() == 1 && others.contains("proc-macro") && cache_proc_macros(env_vars)
+                {
+                    crate_types.proc_macro = true;
+                } else if !others.is_empty() {
+                    let mut others: Vec<&str> = others.iter().map(String::as_str).collect();
+                    others.sort_unstable();
                     let others_string = others.join(",");
                     cannot_cache!("crate-type", others_string)
                 }
@@ -1191,20 +1849,17 @@ fn parse_arguments(arguments: &[OsString], cwd: &Path) -> CompilerArguments<Pars
             }
             Some(CrateName(value)) => crate_name = Some(value.clone()),
             Some(OutDir(value)) => output_dir = Some(value.clone()),
-            Some(Extern(ArgExtern { path, .. })) => externs.push(path.clone()),
+            Some(Extern(ArgExtern { path, .. })) => externs.extend(path.clone()),
             Some(CodeGen(ArgCodegen { opt, value })) => {
-                match (opt.as_ref(), value) {
+                // rustc takes `-C extra_filename` as well as `-C extra-filename`.
+                match (opt.replace('_', "-").as_str(), value) {
                     ("extra-filename", Some(value)) => extra_filename = Some(value.to_owned()),
                     ("extra-filename", None) => cannot_cache!("extra-filename"),
-                    ("profile-use", Some(v)) => profile = Some(v.clone()),
-                    // Incremental compilation makes a mess of sccache's entire world
-                    // view. It produces additional compiler outputs that we don't cache,
-                    // and just letting rustc do its work in incremental mode is likely
-                    // to be faster than trying to fetch a result from cache anyway, so
-                    // don't bother caching compiles where it's enabled currently.
-                    // Longer-term we would like to figure out better integration between
-                    // sccache and rustc in the incremental scenario:
-                    // https://github.com/mozilla/sccache/issues/236
+                    ("linker", Some(value)) => linker = Some(value.to_owned()),
+                    ("link-arg" | "link-args", value) => link_arg = value.clone(),
+                    // Not cached by default: rustc reusing the incremental directory is
+                    // likely faster than a cache hit. See #236.
+                    ("incremental", Some(_)) if cache_incremental(env_vars) => {}
                     ("incremental", _) => cannot_cache!("incremental"),
                     (_, _) => (),
                 }
@@ -1261,7 +1916,14 @@ fn parse_arguments(arguments: &[OsString], cwd: &Path) -> CompilerArguments<Pars
         // strip colors if necessary.
         match arg.get_data() {
             Some(Color(_)) => {}
-            _ => args.push(arg.normalize(NormalizedDisposition::Separated)),
+            _ => {
+                let arg = arg.normalize(NormalizedDisposition::Separated);
+                // Re-emitting a joined option as `--flag @file` makes rustc expand the file.
+                if arg.emits_at_file() {
+                    cannot_cache!("@");
+                }
+                args.push(arg);
+            }
         }
     }
 
@@ -1293,42 +1955,58 @@ fn parse_arguments(arguments: &[OsString], cwd: &Path) -> CompilerArguments<Pars
     if let CrateTypes {
         rlib: false,
         staticlib: false,
+        proc_macro: false,
     } = crate_types
     {
-        cannot_cache!("crate-type", "No crate-type passed".to_owned())
+        cannot_cache!("crate-type", NO_CRATE_TYPE_PASSED.to_owned())
     }
+    let linker = if crate_types.proc_macro {
+        // The linker finds a native library itself, so its contents aren't hashed.
+        if let Some(name) = unbundled_library {
+            cannot_cache!("proc-macro native library", name)
+        }
+        // What the linker reads from them isn't hashed either.
+        if let Some(arg) = link_arg {
+            cannot_cache!("proc-macro link-arg", arg)
+        }
+        let Some(linker) = linker.or_else(|| default_linker(host).map(str::to_owned)) else {
+            cannot_cache!("proc-macro linker", "default".to_owned())
+        };
+        let path = env_vars
+            .iter()
+            .find(|(k, _)| env_var_name_matches(k, "PATH"))
+            .map(|(_, v)| v.clone());
+        match which::which_in(&linker, path, cwd) {
+            Ok(path) => Some(path),
+            Err(_) => cannot_cache!("proc-macro linker", linker),
+        }
+    } else {
+        None
+    };
     // We won't cache invocations that are outputting anything but
     // linker output and dep-info.
     if emit.iter().any(|e| !ALLOWED_EMIT.contains(e.as_str())) {
         cannot_cache!("unsupported --emit");
     }
 
-    // Figure out the dep-info filename, if emitting dep-info.
-    let dep_info = if emit.contains("dep-info") {
-        let mut dep_info = crate_name.clone();
-        if let Some(extra_filename) = extra_filename.clone() {
-            dep_info.push_str(&extra_filename[..]);
-        }
-        dep_info.push_str(".d");
-        Some(dep_info)
-    } else {
-        None
+    // rustc names the dep-info and gcno files by replacing the extension of the crate name plus
+    // extra-filename, so `-C extra-filename=-1.2.3` gives `<crate>-1.2.d`.
+    let mut file_stem = crate_name.clone();
+    if let Some(extra_filename) = extra_filename {
+        file_stem.push_str(&extra_filename);
+    }
+    let with_extension = |extension: &str| {
+        Path::new(&file_stem)
+            .with_extension(extension)
+            .to_string_lossy()
+            .into_owned()
     };
 
-    // Ignore profile is `link` is not in emit which means we are running `cargo check`.
-    let profile = if emit.contains("link") { profile } else { None };
+    // Figure out the dep-info filename, if emitting dep-info.
+    let dep_info = emit.contains("dep-info").then(|| with_extension("d"));
 
     // Figure out the gcno filename, if producing gcno files with `-Zprofile`.
-    let gcno = if gcno && emit.contains("link") {
-        let mut gcno = crate_name.clone();
-        if let Some(extra_filename) = extra_filename {
-            gcno.push_str(&extra_filename[..]);
-        }
-        gcno.push_str(".gcno");
-        Some(gcno)
-    } else {
-        None
-    };
+    let gcno = (gcno && emit.contains("link")).then(|| with_extension("gcno"));
 
     // Locate all static libs specified on the commandline.
     let staticlibs = static_lib_names
@@ -1365,13 +2043,71 @@ fn parse_arguments(arguments: &[OsString], cwd: &Path) -> CompilerArguments<Pars
         staticlibs,
         crate_name,
         dep_info: dep_info.map(|s| s.into()),
-        profile: profile.map(|s| s.into()),
         gcno: gcno.map(|s| s.into()),
         emit,
         color_mode,
         has_json,
         target_json,
+        linker,
     })
+}
+
+fn rust_dist_toolchain_weak_key(base: &Digest, sysroot: &Path) -> String {
+    let mut weak = base.clone();
+    // Distributed Rust toolchain archives preserve the sysroot's absolute layout.
+    // The weak map must therefore distinguish identical toolchain contents installed
+    // at different paths even though ordinary compile cache keys can remain portable.
+    sysroot.hash(&mut HashToDigest { digest: &mut weak });
+    weak.finish()
+}
+
+/// `value` with the basedirs stripped from where a pathname can start, see
+/// [`strip_basedirs_from_arg`]. A value that is not valid UTF-8 is kept as is.
+///
+/// A stripped value starts with a NUL, which no environment variable, argument
+/// or path can contain, so it never hashes like an unstripped one: a value equal
+/// to a basedir is not keyed like an unset `option_env!`.
+fn strip_basedirs_os<'a>(value: &'a OsStr, basedirs: &[Vec<u8>]) -> Cow<'a, OsStr> {
+    match strip_basedirs_from_arg(value.as_encoded_bytes(), basedirs) {
+        Cow::Owned(stripped) => String::from_utf8(stripped).map_or(Cow::Borrowed(value), |s| {
+            Cow::Owned(format!("\0{s}").into())
+        }),
+        Cow::Borrowed(_) => Cow::Borrowed(value),
+    }
+}
+
+/// The Cargo build directory holding `output_dir`, as a basedir: its nearest ancestor with
+/// `.rustc_info.json` or `CACHEDIR.TAG`. Cargo writes both there, but either can be missing.
+fn cargo_build_root_basedir(output_dir: &Path) -> Option<Vec<u8>> {
+    let root = output_dir.ancestors().find(|dir| {
+        dir.join(".rustc_info.json").is_file() || dir.join(CACHEDIR_TAG_FILE_NAME).is_file()
+    })?;
+    let mut b = root.to_str()?.as_bytes().to_vec();
+    b.push(b'/');
+    Some(if cfg!(windows) {
+        crate::util::normalize_win_path(&b)
+    } else {
+        b
+    })
+}
+
+/// Whether an env-dep is listed in `SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS`. rustc lists the
+/// name as the crate wrote it, which on Windows can differ in case from the listed one.
+fn basedirs_verbatim_env_deps<'a>(
+    env_vars: &'a [(OsString, OsString)],
+    basedirs: &[Vec<u8>],
+) -> impl Fn(&OsStr) -> bool + 'a {
+    const VAR: &str = "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS";
+    let mut names = vec![];
+    if !basedirs.is_empty()
+        && let Some((_, value)) = env_vars.iter().find(|(k, _)| env_var_name_matches(k, VAR))
+    {
+        match value.to_str() {
+            Some(value) => names.extend(value.split(',').map(str::trim).filter(|n| !n.is_empty())),
+            None => warn!("Ignoring {VAR}: not valid UTF-8: {value:?}"),
+        }
+    }
+    move |var| names.iter().any(|name| env_var_name_matches(var, name))
 }
 
 #[allow(clippy::suspicious_else_formatting)] // False positive
@@ -1388,15 +2124,27 @@ where
         _may_dist: bool,
         pool: &tokio::runtime::Handle,
         _rewrite_includes_only: bool,
-        _storage: Arc<dyn Storage>,
+        storage: Arc<dyn Storage>,
         _cache_control: CacheControl,
     ) -> Result<HashResult<T>> {
         trace!("[{}]: generate_hash_key", self.parsed_args.crate_name);
+        let output_dir = cwd.join(&self.parsed_args.output_dir);
+        let basedirs = compile_basedirs(&env_vars, storage.basedirs());
+        let uses_git_root = compile_uses_git_root(&env_vars);
+        let basedirs = if uses_git_root {
+            with_worktree_roots(&basedirs, &[&output_dir, &cwd])
+        } else {
+            Cow::Borrowed(&*basedirs)
+        };
+        // Keep the incremental directory out of the key, and out of the dep-info and
+        // file-names runs so they don't touch it.
+        let incremental = self.parsed_args.arguments.iter().any(is_incremental_arg);
         // TODO: this doesn't produce correct arguments if they should be concatenated - should use iter_os_strings
         let os_string_arguments: Vec<(OsString, Option<OsString>)> = self
             .parsed_args
             .arguments
             .iter()
+            .filter(|arg| !is_incremental_arg(arg))
             .map(|arg| {
                 (
                     arg.to_os_string(),
@@ -1404,13 +2152,17 @@ where
                 )
             })
             .collect();
-        // `filtered_arguments` omits --emit and --out-dir arguments.
+        // `filtered_arguments` omits --emit, --out-dir and -C extra-filename arguments.
         // It's used for invoking rustc with `--emit=dep-info` to get the list of
-        // source files for this crate.
+        // source files for this crate. That run passes `-o`, which makes rustc warn
+        // that it ignores extra-filename.
         let filtered_arguments = os_string_arguments
             .iter()
             .filter_map(|(arg, val)| {
-                if arg == "--emit" || arg == "--out-dir" {
+                let extra_filename = val
+                    .as_ref()
+                    .is_some_and(|v| v.to_string_lossy().starts_with("extra-filename="));
+                if arg == "--emit" || arg == "--out-dir" || extra_filename {
                     None
                 } else {
                     Some((arg, val))
@@ -1419,22 +2171,21 @@ where
             .flat_map(|(arg, val)| Some(arg).into_iter().chain(val))
             .cloned()
             .collect::<Vec<_>>();
-        // Find all the source files and hash them
-        let source_hashes_pool = pool.clone();
-        let source_files_and_hashes_and_env_deps = async {
-            let (source_files, env_deps) = get_source_files_and_env_deps(
-                creator,
-                &self.parsed_args.crate_name,
-                &self.executable,
-                &filtered_arguments,
-                &cwd,
-                &env_vars,
-                pool,
-            )
-            .await?;
-            let source_hashes = hash_all(&source_files, &source_hashes_pool).await?;
-            Ok((source_files, source_hashes, env_deps))
-        };
+
+        // Turn arguments into a simple Vec<OsString> to calculate outputs.
+        let flat_os_string_arguments: Vec<OsString> = os_string_arguments
+            .iter()
+            .cloned()
+            .flat_map(|(arg, val)| iter::once(arg).chain(val))
+            .collect();
+        let dep_info_key_arguments = flat_os_string_arguments.clone();
+        let outputs = get_compiler_outputs(
+            creator,
+            &self.executable,
+            flat_os_string_arguments,
+            &cwd,
+            &env_vars,
+        );
 
         // Hash the contents of the externs listed on the commandline.
         trace!(
@@ -1448,7 +2199,7 @@ where
             .iter()
             .map(|e| cwd.join(e))
             .collect::<Vec<_>>();
-        let extern_hashes = hash_all(&abs_externs, pool);
+        let extern_hashes = hash_all_externs(&abs_externs, pool);
         // Hash the contents of the staticlibs listed on the commandline.
         trace!(
             "[{}]: hashing {} staticlibs",
@@ -1476,19 +2227,79 @@ where
         }
 
         let target_json_hash = hash_all(&target_json_files, pool);
+        let inputs =
+            async { futures::try_join!(extern_hashes, staticlib_hashes, target_json_hash) };
 
-        // Perform all hashing operations on the files.
-        let (
-            (source_files, source_hashes, mut env_deps),
-            extern_hashes,
-            staticlib_hashes,
-            target_json_hash,
-        ) = futures::try_join!(
-            source_files_and_hashes_and_env_deps,
-            extern_hashes,
-            staticlib_hashes,
-            target_json_hash
-        )?;
+        // Find all the source files and hash them, and the outputs, reusing what
+        // earlier runs with the same inputs found if those files are unchanged.
+        let dep_info_key = dep_info_key(
+            &self.compiler_shlibs_digests,
+            &self.version,
+            &dep_info_key_arguments,
+            &cwd,
+            &env_vars,
+        );
+        let source_files_and_hashes_and_env_deps = async {
+            let (source_files, env_deps, dep_info) = get_source_files_and_env_deps(
+                creator,
+                &self.parsed_args.crate_name,
+                &self.executable,
+                &filtered_arguments,
+                &cwd,
+                &env_vars,
+                pool,
+            )
+            .await?;
+            let source_hashes = hash_all(&source_files, pool).await?;
+            Ok::<_, Error>((source_files, source_hashes, env_deps, dep_info))
+        };
+
+        let (inputs, (source_files, source_hashes, mut env_deps, dep_info_text), mut outputs) =
+            match remembered_dep_info(&dep_info_key) {
+                Some(remembered) => {
+                    let inputs = inputs.await?;
+                    if remembered.is_current(&inputs, pool).await {
+                        // Never polled, so neither rustc run happens.
+                        drop(source_files_and_hashes_and_env_deps);
+                        drop(outputs);
+                        trace!(
+                            "[{}]: reusing the dep-info and outputs of earlier runs",
+                            self.parsed_args.crate_name
+                        );
+                        let RememberedDepInfo {
+                            inputs,
+                            source_files,
+                            source_hashes,
+                            env_deps,
+                            dep_info,
+                            outputs,
+                        } = remembered;
+                        (
+                            inputs,
+                            (source_files, source_hashes, env_deps, dep_info),
+                            outputs,
+                        )
+                    } else {
+                        let (sources, outputs) =
+                            futures::try_join!(source_files_and_hashes_and_env_deps, outputs)?;
+                        remember_dep_info(dep_info_key, inputs.clone(), &sources, &outputs);
+                        (inputs, sources, outputs)
+                    }
+                }
+                None => {
+                    // Nothing to reuse: invoke the compiler and perform all
+                    // hashing operations on the files at once.
+                    let (inputs, sources, outputs) =
+                        futures::try_join!(inputs, source_files_and_hashes_and_env_deps, outputs)?;
+                    remember_dep_info(dep_info_key, inputs.clone(), &sources, &outputs);
+                    (inputs, sources, outputs)
+                }
+            };
+        let (extern_hashes, staticlib_hashes, target_json_hash) = inputs;
+        let linker_hash = match &self.parsed_args.linker {
+            Some(linker) => hash_all(std::slice::from_ref(linker), pool).await?.pop(),
+            None => None,
+        };
 
         // If you change any of the inputs to the hash, you should change `CACHE_VERSION`.
         let mut m = Digest::new();
@@ -1499,7 +2310,7 @@ where
         for d in &self.compiler_shlibs_digests {
             m.update(d.as_bytes());
         }
-        let weak_toolchain_key = m.clone().finish();
+        let weak_toolchain_key = rust_dist_toolchain_weak_key(&m, &self.sysroot);
         // 3. The full commandline (self.arguments)
         // TODO: there will be full paths here, it would be nice to
         // normalize them so we can get cross-machine cache hits.
@@ -1534,11 +2345,15 @@ where
                 .chain(sortables)
                 .flat_map(|(arg, val)| iter::once(arg).chain(val.as_ref()))
                 .fold(OsString::new(), |mut a, b| {
-                    a.push(b);
+                    a.push(strip_basedirs_os(b, &basedirs));
                     a
                 })
         };
         args.hash(&mut HashToDigest { digest: &mut m });
+        // rustc's outputs differ when incremental, e.g. in the default codegen-units.
+        if incremental {
+            m.delimiter(b"incremental");
+        }
         // 4. The digest of all source files (this includes src file from cmdline).
         // 5. The digest of all files listed on the commandline (self.externs).
         // 6. The digest of all static libraries listed on the commandline (self.staticlibs).
@@ -1554,11 +2369,36 @@ where
         // 8. Environment variables: Hash all environment variables listed in the rustc dep-info
         //    output. Additionally also has all environment variables starting with `CARGO_`,
         //    since those are not listed in dep-info but affect cacheability.
+        //    A crate that bakes a listed env-dep such as `env!("CARGO_MANIFEST_DIR")` into its
+        //    outputs must not hit across checkouts. Stripped values start with a NUL, unlike these.
+        //    With basedirs configured, the compile's Cargo build root counts as one more for
+        //    env-deps: a build script's `OUT_DIR` lives there, outside any checkout.
+        //    Also with SCCACHE_BASEDIRS_GIT_ROOT on, even when it finds no root.
         env_deps.sort();
+        let env_dep_basedirs: Cow<'_, [Vec<u8>]> = match &*basedirs {
+            // No env-deps, nothing to strip: skip the stat calls.
+            all if (all.is_empty() && !uses_git_root) || env_deps.is_empty() => Cow::Borrowed(all),
+            all => match cargo_build_root_basedir(&output_dir) {
+                Some(root) => Cow::Owned(all.iter().cloned().chain([root]).collect()),
+                None => Cow::Borrowed(all),
+            },
+        };
+        let verbatim = basedirs_verbatim_env_deps(&env_vars, &env_dep_basedirs);
         for (var, val) in env_deps.iter() {
             var.hash(&mut HashToDigest { digest: &mut m });
+            let Some(val) = val else {
+                // `option_env!` yields `None` for an unset variable and `Some("")` for an
+                // empty one, so the two must not share a key.
+                m.update(b"\0");
+                continue;
+            };
             m.update(b"=");
-            val.hash(&mut HashToDigest { digest: &mut m });
+            if verbatim(var) {
+                val.hash(&mut HashToDigest { digest: &mut m });
+            } else {
+                strip_basedirs_os(val, &env_dep_basedirs)
+                    .hash(&mut HashToDigest { digest: &mut m });
+            }
         }
         let mut env_vars: Vec<_> = env_vars
             .iter()
@@ -1577,11 +2417,17 @@ where
             // CARGO_REGISTRIES_*_TOKEN contains non-cacheable secrets.
             // Registry override config doesn't need to be hashed, because deps' package IDs
             // already uniquely identify the relevant registries.
-            // CARGO_BUILD_JOBS only affects Cargo's parallelism, not rustc output.
+            // CARGO_TARGET_DIR and CARGO_BUILD_* configure Cargo. What they change for rustc
+            // arrives as arguments, which are hashed. A crate that reads one with `env!` gets it
+            // through dep-info, also hashed.
+            // CARGO_TRIM_PATHS_* are for build scripts to forward to the tools they run.
+            // rustc does not read them
             // CARGO_ENCODED_RUSTFLAGS is already cached in argument list
             if var == "CARGO_MAKEFLAGS"
                 || var.starts_with("CARGO_REGISTRIES_")
-                || var == "CARGO_BUILD_JOBS"
+                || var == "CARGO_TARGET_DIR"
+                || var.starts_with("CARGO_BUILD_")
+                || var.starts_with("CARGO_TRIM_PATHS_")
                 || var == "CARGO_ENCODED_RUSTFLAGS"
             {
                 continue;
@@ -1589,27 +2435,18 @@ where
 
             var.hash(&mut HashToDigest { digest: &mut m });
             m.update(b"=");
-            val.hash(&mut HashToDigest { digest: &mut m });
+            strip_basedirs_os(val, &basedirs).hash(&mut HashToDigest { digest: &mut m });
         }
         // 9. The cwd of the compile. This will wind up in the rlib.
-        cwd.hash(&mut HashToDigest { digest: &mut m });
+        Path::new(&strip_basedirs_os(cwd.as_os_str(), &basedirs))
+            .hash(&mut HashToDigest { digest: &mut m });
         // 10. The version of the compiler.
         self.version.hash(&mut HashToDigest { digest: &mut m });
-
-        // Turn arguments into a simple Vec<OsString> to calculate outputs.
-        let flat_os_string_arguments: Vec<OsString> = os_string_arguments
-            .into_iter()
-            .flat_map(|(arg, val)| iter::once(arg).chain(val))
-            .collect();
-
-        let mut outputs = get_compiler_outputs(
-            creator,
-            &self.executable,
-            flat_os_string_arguments,
-            &cwd,
-            &env_vars,
-        )
-        .await?;
+        // 11. The linker of a proc-macro.
+        if let Some(h) = linker_hash {
+            m.delimiter(b"linker");
+            m.update(h.as_bytes());
+        }
 
         // metadata / dep-info don't ever generate binaries, but
         // rustc still makes them appear in the --print
@@ -1655,6 +2492,38 @@ where
             }
         }
 
+        // Write dep-info from this invocation rather than restoring it from the cache,
+        // which may come from another directory or machine (mozilla/sccache#984).
+        //
+        // Like rustc, it is written before compiling, so a failed compile leaves it behind.
+        // cargo reads dep-info only after rustc succeeds. See
+        //
+        // * https://github.com/rust-lang/rust/blob/1d81eb4ad9cd207/compiler/rustc_driver_impl/src/lib.rs#L311-L325
+        // * https://github.com/rust-lang/cargo/blob/29c5daa1afc2623/src/compiler/mod.rs#L529-L551
+        if let Some(dep_info) = &self.parsed_args.dep_info {
+            let dep_info = self.parsed_args.output_dir.join(dep_info);
+            let targets = std::iter::once(dep_info.clone())
+                .chain(outputs.iter().map(|o| self.parsed_args.output_dir.join(o)))
+                .collect::<Vec<_>>();
+            // Add the custom dist toolchain archive, if any, as a prerequisite,
+            // so swapping it out would trigger a rebuild.
+            // A local compile doesn't use the archive, and rustc overwrites this file anyway.
+            let text = dep_info_with_targets(
+                &dep_info_text,
+                targets.iter().map(|p| p.as_path()),
+                self.dist_archive.as_deref(),
+            )
+            .with_context(|| {
+                format!(
+                    "Failed to derive dep-info for {}",
+                    self.parsed_args.crate_name
+                )
+            })?;
+            let path = cwd.join(&dep_info);
+            fs::write(&path, text)
+                .with_context(|| format!("Failed to write dep-info to {}", path.display()))?;
+        }
+
         // Convert output files into a map of basename -> full
         // path, and remove some unneeded / non-existing ones,
         // see https://github.com/rust-lang/rust/pull/68799.
@@ -1671,28 +2540,29 @@ where
                 )
             })
             .collect::<HashMap<_, _>>();
-        let dep_info = if let Some(dep_info) = &self.parsed_args.dep_info {
-            let p = self.parsed_args.output_dir.join(dep_info);
-            outputs.insert(
-                dep_info.to_string_lossy().into_owned(),
-                ArtifactDescriptor {
-                    path: p.clone(),
-                    optional: false,
-                },
-            );
-            Some(p)
-        } else {
-            None
-        };
-        if let Some(profile) = &self.parsed_args.profile {
-            let p = self.parsed_args.output_dir.join(profile);
-            outputs.insert(
-                profile.to_string_lossy().into_owned(),
-                ArtifactDescriptor {
-                    path: p,
-                    optional: true,
-                },
-            );
+        // An MSVC proc-macro also has an import library, an export file and a PDB.
+        if self.parsed_args.crate_types.proc_macro {
+            let dlls: Vec<_> = outputs
+                .keys()
+                .filter_map(|o| o.strip_suffix(".dll"))
+                .map(str::to_owned)
+                .collect();
+            for stem in dlls {
+                for extra in [
+                    format!("{stem}.dll.lib"),
+                    format!("{stem}.dll.exp"),
+                    format!("{stem}.pdb"),
+                ] {
+                    let path = self.parsed_args.output_dir.join(&extra);
+                    outputs.insert(
+                        extra,
+                        ArtifactDescriptor {
+                            path,
+                            optional: true,
+                        },
+                    );
+                }
+            }
         }
         if let Some(gcno) = &self.parsed_args.gcno {
             let p = self.parsed_args.output_dir.join(gcno);
@@ -1726,19 +2596,21 @@ where
                 executable: self.executable.clone(),
                 host: self.host.clone(),
                 sysroot: self.sysroot.clone(),
+                #[cfg(feature = "dist-client")]
+                target_libdir: self.target_libdir.clone(),
                 arguments,
                 inputs,
                 outputs,
                 crate_link_paths: self.parsed_args.crate_link_paths.clone(),
                 crate_name: self.parsed_args.crate_name.clone(),
                 crate_types: self.parsed_args.crate_types.clone(),
-                dep_info,
                 cwd,
                 env_vars,
                 #[cfg(feature = "dist-client")]
                 rlib_dep_reader: self.rlib_dep_reader.clone(),
             }),
             weak_toolchain_key,
+            direct_cache_type: DirectCacheType::NotAttempted,
         })
     }
 
@@ -1777,6 +2649,7 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             ref env_vars,
             ref host,
             ref sysroot,
+            ref crate_types,
             ..
         } = *self;
 
@@ -1786,18 +2659,28 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             let _ = path_transformer;
             let _ = host;
             let _ = sysroot;
+            let _ = crate_types;
         }
 
         trace!("[{}]: compile", crate_name);
 
+        let spawn_arguments: Vec<OsString> = arguments
+            .iter()
+            .flat_map(|arg| arg.iter_os_strings())
+            .collect();
+        // The response file lives as long as the command, see `arguments_for_spawn`.
+        let (spawn_arguments, response_file) =
+            arguments_for_spawn(executable, &spawn_arguments, COMMAND_LINE_LIMIT)?;
         let command = SingleCompileCommand {
             executable: executable.to_owned(),
-            arguments: arguments
-                .iter()
-                .flat_map(|arg| arg.iter_os_strings())
-                .collect(),
+            arguments: spawn_arguments,
             env_vars: env_vars.to_owned(),
             cwd: cwd.to_owned(),
+            // rustc reads `CARGO_MAKEFLAGS` and runs codegen on a thread pool
+            // sized by the jobserver. Without one, every concurrent rustc
+            // spawns as many threads as there are CPUs, which is the
+            // oversubscription sccache's own jobserver exists to prevent.
+            share_jobserver: true,
         };
 
         #[cfg(not(feature = "dist-client"))]
@@ -1814,6 +2697,15 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
                         }
                     }
                 };
+            }
+
+            // The incremental directory is local state.
+            if arguments.iter().any(is_incremental_arg) {
+                return None;
+            }
+            // The linker is local.
+            if crate_types.proc_macro {
+                return None;
             }
 
             let mut dist_arguments = vec![];
@@ -1905,6 +2797,10 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             })
         })();
 
+        let command = WithResponseFile {
+            inner: command,
+            _response_file: response_file,
+        };
         Ok((CCompileCommand::new(command), dist_command, Cacheable::Yes))
     }
 
@@ -1917,8 +2813,8 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             inputs,
             crate_link_paths,
             sysroot,
+            target_libdir,
             crate_types,
-            dep_info,
             rlib_dep_reader,
             env_vars,
             ..
@@ -1936,8 +2832,11 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             path_transformer,
             rlib_dep_reader,
         });
-        let toolchain_packager = Box::new(RustToolchainPackager { sysroot });
-        let outputs_rewriter = Box::new(RustOutputsRewriter { dep_info });
+        let toolchain_packager = Box::new(RustToolchainPackager {
+            sysroot,
+            target_libdir,
+        });
+        let outputs_rewriter = Box::new(NoopOutputsRewriter);
 
         Ok((inputs_packager, toolchain_packager, outputs_rewriter))
     }
@@ -1974,16 +2873,30 @@ struct RustInputsPackager {
 #[cfg(feature = "dist-client")]
 fn can_trim_this(input_path: &Path) -> bool {
     trace!("can_trim_this: input_path={:?}", input_path);
-    let mut ar_path = input_path.to_path_buf();
-    ar_path.set_extension("a");
-    // Check if the input path exists with both a .rlib and a .a, in which case
-    // we want to refuse to trim, otherwise triggering
+    // A dependency that also emits a linkable artifact is handed to its
+    // dependents as a whole rlib rather than as metadata, so trimming it to
+    // metadata strands the remote compile.
     // https://bugzilla.mozilla.org/show_bug.cgi?id=1760743
     input_path
         .extension()
         .map(|e| e == RLIB_EXTENSION)
         .unwrap_or(false)
-        && !ar_path.exists()
+        && !has_link_artifact_sibling(input_path)
+}
+
+/// Whether `rlib` sits beside a staticlib, cdylib or dylib built from the same crate.
+#[cfg(feature = "dist-client")]
+fn has_link_artifact_sibling(rlib: &Path) -> bool {
+    const LINK_EXTENSIONS: &[&str] = &["a", "so", "dylib", "dll", "wasm"];
+    let (Some(dir), Some(stem)) = (rlib.parent(), rlib.file_stem().and_then(|s| s.to_str())) else {
+        return false;
+    };
+    // Only some of the artifacts carry the `lib` prefix the rlib has.
+    let unprefixed = stem.strip_prefix("lib").unwrap_or(stem);
+    LINK_EXTENSIONS.iter().any(|ext| {
+        dir.join(format!("{stem}.{ext}")).exists()
+            || dir.join(format!("{unprefixed}.{ext}")).exists()
+    })
 }
 
 #[test]
@@ -2004,6 +2917,82 @@ fn test_can_trim_this() {
     // we need to refuse to allow trimming
     let _ar_file = create_file(tempdir, "libtest.a", |_f| Ok(())).unwrap();
     assert!(!can_trim_this(&rlib_file));
+
+    // Same for a cdylib, whose artifact shares the rlib's stem
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache_test")
+        .tempdir()
+        .unwrap();
+    let tempdir = tempdir.path();
+    let rlib_file = create_file(tempdir, "libtest.rlib", |_f| Ok(())).unwrap();
+    assert!(can_trim_this(&rlib_file));
+    let _so_file = create_file(tempdir, "libtest.so", |_f| Ok(())).unwrap();
+    assert!(!can_trim_this(&rlib_file));
+
+    // A wasm cdylib is the same case, minus the `lib` prefix
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache_test")
+        .tempdir()
+        .unwrap();
+    let tempdir = tempdir.path();
+    let rlib_file = create_file(tempdir, "libtest.rlib", |_f| Ok(())).unwrap();
+    assert!(can_trim_this(&rlib_file));
+    let _wasm_file = create_file(tempdir, "test.wasm", |_f| Ok(())).unwrap();
+    assert!(!can_trim_this(&rlib_file));
+}
+
+/// Extract the crate name and extension from a library file path in a crate
+/// link directory.
+///
+/// Filenames are normally `lib<crate>-<metadata-hash>.<ext>`, but some Rust
+/// library artifacts can have no metadata hash (for example, an observed
+/// `libcrc_fast.rlib`). In that case `rsplitn(2, '-')` yields a single element,
+/// so the whole filename is the libname.
+#[cfg(feature = "dist-client")]
+fn crate_name_and_ext_from_lib_path(path: &Path) -> Option<(&str, &str, bool)> {
+    let ext = path.extension()?.to_str()?;
+    let stem = path.file_stem()?.to_str()?;
+    let mut rev_name_split = stem.rsplitn(2, '-');
+    let suffix_or_name = rev_name_split.next()?;
+    let (libname, hashless) = match rev_name_split.next() {
+        Some(name) => (name, false),
+        None => (suffix_or_name, true),
+    };
+    if libname.starts_with(DLL_PREFIX) && ext == DLL_EXTENSION {
+        Some((&libname[DLL_PREFIX.len()..], ext, hashless))
+    } else if libname.starts_with(RLIB_PREFIX) && (ext == RLIB_EXTENSION || ext == RMETA_EXTENSION)
+    {
+        Some((&libname[RLIB_PREFIX.len()..], ext, hashless))
+    } else {
+        None
+    }
+}
+
+#[test]
+#[cfg(feature = "dist-client")]
+fn test_crate_name_and_ext_from_lib_path() {
+    let dynamic_hashed = format!("{DLL_PREFIX}foo-abc123.{DLL_EXTENSION}");
+    let dynamic_hashless = format!("{DLL_PREFIX}crc_fast.{DLL_EXTENSION}");
+    let cases = [
+        ("libfoo-abc123.rlib", Some(("foo", "rlib", false))),
+        ("libfoo-abc123.rmeta", Some(("foo", "rmeta", false))),
+        ("libcrc_fast.rmeta", Some(("crc_fast", "rmeta", true))),
+        ("libcrc_fast.rlib", Some(("crc_fast", "rlib", true))),
+        (dynamic_hashed.as_str(), Some(("foo", DLL_EXTENSION, false))),
+        (
+            dynamic_hashless.as_str(),
+            Some(("crc_fast", DLL_EXTENSION, true)),
+        ),
+        ("foo.txt", None),
+        (
+            "libxai_file_utils-abc123.rmeta",
+            Some(("xai_file_utils", "rmeta", false)),
+        ),
+    ];
+
+    for (path, expected) in cases {
+        assert_eq!(crate_name_and_ext_from_lib_path(Path::new(path)), expected);
+    }
 }
 
 #[cfg(feature = "dist-client")]
@@ -2091,8 +3080,9 @@ impl pkg::InputsPackager for RustInputsPackager {
         };
 
         let mut tar_inputs = vec![];
+        let mut traversed_dirs = vec![];
         for input_path in inputs {
-            let input_path = pkg::simplify_path(&input_path)?;
+            let input_path = pkg::simplify_path_and_dirs(&input_path, &mut traversed_dirs)?;
             if let Some(ext) = input_path.extension() {
                 if !super::CAN_DIST_DYLIBS && ext == DLL_EXTENSION {
                     bail!(
@@ -2143,7 +3133,8 @@ impl pkg::InputsPackager for RustInputsPackager {
         // crate, otherwise we need to send everything.
         let mut tar_crate_libs = vec![];
         for crate_link_path in crate_link_paths {
-            let crate_link_path = pkg::simplify_path(&crate_link_path)?;
+            let crate_link_path =
+                pkg::simplify_path_and_dirs(&crate_link_path, &mut traversed_dirs)?;
             let dir_entries = match fs::read_dir(crate_link_path) {
                 Ok(iter) => iter,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -2158,32 +3149,16 @@ impl pkg::InputsPackager for RustInputsPackager {
 
                 {
                     // Take a look at the path and see if it's something we care about
-                    let libname: &str = match path.file_name().and_then(|s| s.to_str()) {
-                        Some(name) => {
-                            let mut rev_name_split = name.rsplitn(2, '-');
-                            let _extra_filename_and_ext = rev_name_split.next();
-                            let libname = if let Some(libname) = rev_name_split.next() {
-                                libname
-                            } else {
-                                continue;
-                            };
-                            assert!(rev_name_split.next().is_none());
-                            libname
-                        }
+                    let (crate_name, ext, hashless) = match crate_name_and_ext_from_lib_path(&path)
+                    {
+                        Some(c) => c,
                         None => continue,
                     };
-                    let (crate_name, ext): (&str, _) = match path.extension() {
-                        Some(ext) if libname.starts_with(DLL_PREFIX) && ext == DLL_EXTENSION => {
-                            (&libname[DLL_PREFIX.len()..], ext)
-                        }
-                        Some(ext) if libname.starts_with(RLIB_PREFIX) && ext == RLIB_EXTENSION => {
-                            (&libname[RLIB_PREFIX.len()..], ext)
-                        }
-                        Some(ext) if libname.starts_with(RLIB_PREFIX) && ext == RMETA_EXTENSION => {
-                            (&libname[RLIB_PREFIX.len()..], ext)
-                        }
-                        _ => continue,
-                    };
+                    // Without rustc dependency names, a hashless native library such as
+                    // libz.so is indistinguishable from a hashless Rust artifact.
+                    if hashless && rlib_dep_reader_and_names.is_none() {
+                        continue;
+                    }
                     if let Some((_, ref dep_crate_names)) = rlib_dep_reader_and_names {
                         // We have a list of crate names we care about, see if this lib is a candidate
                         if !dep_crate_names.contains(crate_name) {
@@ -2213,6 +3188,12 @@ impl pkg::InputsPackager for RustInputsPackager {
         // There are almost certainly duplicates from explicit externs also within the lib search paths
         all_tar_inputs.dedup();
 
+        // Resolving `a/b/../../c` on Unix walks into `a/b` before `..`, so any
+        // traversed directory must exist on the server even when no files are
+        // packaged beneath it.
+        traversed_dirs.sort();
+        traversed_dirs.dedup();
+
         // If we're just creating an rlib then the only thing inspected inside dependency rlibs is the
         // metadata, in which case we can create a trimmed rlib (which is actually a .a) with the metadata
         let can_trim_rlibs = matches!(
@@ -2220,10 +3201,18 @@ impl pkg::InputsPackager for RustInputsPackager {
             CrateTypes {
                 rlib: true,
                 staticlib: false,
+                proc_macro: false,
             }
         );
 
         let mut builder = tar::Builder::new(wtr);
+
+        for dir_path in &traversed_dirs {
+            let dist_dir_path = path_transformer
+                .as_dist(dir_path)
+                .with_context(|| format!("unable to transform input dir {}", dir_path.display()))?;
+            pkg::append_tar_dir(&mut builder, dir_path, &dist_dir_path)?;
+        }
 
         for (input_path, dist_input_path) in all_tar_inputs.iter() {
             let mut file_header = pkg::make_tar_header(input_path, dist_input_path)?;
@@ -2263,6 +3252,7 @@ impl pkg::InputsPackager for RustInputsPackager {
 #[allow(unused)]
 struct RustToolchainPackager {
     sysroot: PathBuf,
+    target_libdir: PathBuf,
 }
 
 #[cfg(feature = "dist-client")]
@@ -2276,143 +3266,41 @@ impl pkg::ToolchainPackager for RustToolchainPackager {
             "Packaging Rust compiler for sysroot {}",
             self.sysroot.display()
         );
-        let RustToolchainPackager { sysroot } = *self;
+        let RustToolchainPackager {
+            sysroot,
+            target_libdir,
+        } = *self;
 
         let mut package_builder = pkg::ToolchainPackageBuilder::new();
         package_builder.add_common()?;
 
-        let bins_path = sysroot.join(BINS_DIR);
-        let sysroot_executable = bins_path.join("rustc").with_extension(EXE_EXTENSION);
+        // The server only ever runs rustc, so the rest of `$sysroot/bin` (cargo,
+        // rustdoc, rust-analyzer, ...) is left out.
+        let sysroot_executable = sysroot
+            .join(BINS_DIR)
+            .join("rustc")
+            .with_extension(EXE_EXTENSION);
         package_builder.add_executable_and_deps(sysroot_executable)?;
 
-        package_builder.add_dir_contents(&bins_path)?;
-        if BINS_DIR != LIBS_DIR {
-            let libs_path = sysroot.join(LIBS_DIR);
-            package_builder.add_dir_contents(&libs_path)?;
+        // rustlib holds everything rustc loads at runtime: the target libraries,
+        // `rust-lld` and the llvm-tools. Packaging the whole libdir instead would,
+        // for example, drag in all of `/usr/lib` for a rustc installed into /usr.
+        let rustlib_path = rustlib_dir(&target_libdir)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| sysroot.join(LIBS_DIR).join("rustlib"));
+
+        for path in needed_rustlib_entries(&rustlib_path)? {
+            // Ignore anything that is neither a directory nor a file, such as a
+            // dangling symlink, as `add_dir_contents` does.
+            if path.is_dir() {
+                package_builder.add_dir_contents(&path)?;
+            } else if path.is_file() {
+                package_builder.add_file(path)?;
+            }
         }
 
         package_builder.into_compressed_tar(f)
     }
-}
-
-#[cfg(feature = "dist-client")]
-struct RustOutputsRewriter {
-    dep_info: Option<PathBuf>,
-}
-
-#[cfg(feature = "dist-client")]
-impl OutputsRewriter for RustOutputsRewriter {
-    fn handle_outputs(
-        self: Box<Self>,
-        path_transformer: &dist::PathTransformer,
-        output_paths: &[PathBuf],
-        extra_inputs: &[PathBuf],
-    ) -> Result<()> {
-        use std::io::Write;
-
-        // Outputs in dep files (the files at the beginning of lines) are untransformed at this point -
-        // remap-path-prefix is documented to only apply to 'inputs'.
-        trace!("Pondering on rewriting dep file {:?}", self.dep_info);
-        if let Some(dep_info) = self.dep_info {
-            let extra_input_str = extra_inputs
-                .iter()
-                .fold(String::new(), |s, p| s + " " + &p.to_string_lossy());
-            for dep_info_local_path in output_paths {
-                trace!("Comparing with {}", dep_info_local_path.display());
-                if dep_info == *dep_info_local_path {
-                    info!("Replacing using the transformer {:?}", path_transformer);
-                    // Found the dep info file, read it in
-                    let f = fs::File::open(&dep_info)
-                        .with_context(|| "Failed to open dep info file")?;
-                    let mut deps = String::new();
-                    { f }.read_to_string(&mut deps)?;
-                    // Replace all the output paths, at the beginning of lines
-                    for (local_path, dist_path) in get_path_mappings(path_transformer) {
-                        let re_str = format!("(?m)^{}", regex::escape(&dist_path));
-                        let local_path_str = local_path.to_str().with_context(|| {
-                            format!(
-                                "could not convert {} to string for RE replacement",
-                                local_path.display()
-                            )
-                        })?;
-                        error!(
-                            "RE replacing {} with {} in {}",
-                            re_str, local_path_str, deps
-                        );
-                        let re = regex::Regex::new(&re_str).expect("Invalid regex");
-                        deps = re.replace_all(&deps, local_path_str).into_owned();
-                    }
-                    if !extra_inputs.is_empty() {
-                        deps = deps.replace(": ", &format!(":{} ", extra_input_str));
-                    }
-                    // Write the depinfo file
-                    let f =
-                        fs::File::create(&dep_info).context("Failed to recreate dep info file")?;
-                    { f }.write_all(deps.as_bytes())?;
-                    return Ok(());
-                }
-            }
-            // We expected there to be dep info, but none of the outputs matched
-            bail!("No outputs matched dep info file {}", dep_info.display());
-        }
-        Ok(())
-    }
-}
-
-#[test]
-#[cfg(all(feature = "dist-client", target_os = "windows"))]
-fn test_rust_outputs_rewriter() {
-    use crate::compiler::compiler::OutputsRewriter;
-    use crate::test::utils::create_file;
-    use std::io::Write;
-
-    let mut pt = dist::PathTransformer::new();
-    pt.as_dist(Path::new("c:\\")).unwrap();
-    let mappings: Vec<_> = pt.disk_mappings().collect();
-    assert!(mappings.len() == 1);
-    let linux_prefix = &mappings[0].1;
-
-    let depinfo_data = format!("{prefix}/sccache/target/x86_64-unknown-linux-gnu/debug/deps/sccache_dist-c6f3229b9ef0a5c3.rmeta: src/bin/sccache-dist/main.rs src/bin/sccache-dist/build.rs src/bin/sccache-dist/token_check.rs
-
-{prefix}/sccache/target/x86_64-unknown-linux-gnu/debug/deps/sccache_dist-c6f3229b9ef0a5c3.d: src/bin/sccache-dist/main.rs src/bin/sccache-dist/build.rs src/bin/sccache-dist/token_check.rs
-
-src/bin/sccache-dist/main.rs:
-src/bin/sccache-dist/build.rs:
-src/bin/sccache-dist/token_check.rs:
-", prefix=linux_prefix);
-
-    let depinfo_resulting_data = format!("{prefix}/sccache/target/x86_64-unknown-linux-gnu/debug/deps/sccache_dist-c6f3229b9ef0a5c3.rmeta: src/bin/sccache-dist/main.rs src/bin/sccache-dist/build.rs src/bin/sccache-dist/token_check.rs
-
-{prefix}/sccache/target/x86_64-unknown-linux-gnu/debug/deps/sccache_dist-c6f3229b9ef0a5c3.d: src/bin/sccache-dist/main.rs src/bin/sccache-dist/build.rs src/bin/sccache-dist/token_check.rs
-
-src/bin/sccache-dist/main.rs:
-src/bin/sccache-dist/build.rs:
-src/bin/sccache-dist/token_check.rs:
-", prefix="c:");
-
-    let tempdir = tempfile::Builder::new()
-        .prefix("sccache_test")
-        .tempdir()
-        .unwrap();
-    let tempdir = tempdir.path();
-    let depinfo_file = create_file(tempdir, "depinfo.d", |mut f| {
-        f.write_all(depinfo_data.as_bytes())
-    })
-    .unwrap();
-
-    let ror = Box::new(RustOutputsRewriter {
-        dep_info: Some(depinfo_file.clone()),
-    });
-    let () = ror
-        .handle_outputs(&pt, std::slice::from_ref(&depinfo_file), &[])
-        .unwrap();
-
-    let mut s = String::new();
-    fs::File::open(depinfo_file)
-        .unwrap()
-        .read_to_string(&mut s)
-        .unwrap();
-    assert_eq!(s, depinfo_resulting_data);
 }
 
 #[cfg(feature = "dist-client")]
@@ -2580,7 +3468,7 @@ impl RlibDepReader {
             .context("Unable to get rlib modified time")?;
 
         {
-            let mut cache = self.cache.lock().unwrap();
+            let mut cache = self.cache.lock().expect("cache lock poisoned");
             if let Some(deps_detail) = cache.get(rlib)
                 && rlib_mtime == deps_detail.mtime
             {
@@ -2620,7 +3508,7 @@ impl RlibDepReader {
         {
             // This will behave poorly if the rlib is changing under our feet, but in that case rustc
             // will also do the wrong thing, so the user has bigger issues to deal with.
-            let mut cache = self.cache.lock().unwrap();
+            let mut cache = self.cache.lock().expect("cache lock poisoned");
             cache.insert(
                 rlib.to_owned(),
                 RlibDepsDetail {
@@ -2676,6 +3564,11 @@ fn parse_rustc_z_ls(stdout: &str) -> Result<Vec<&str>> {
         let libstring = line_splits
             .next()
             .context("No lib string on line from rustc -Z ls")?;
+        // Ignore metadata after the crate name.
+        let libstring = libstring
+            .split_whitespace()
+            .next()
+            .context("No lib string on line from rustc -Z ls")?;
         if num != dep_names.len() + 1 {
             bail!(
                 "Unexpected numbering of {} in rustc -Z ls output",
@@ -2711,6 +3604,23 @@ fn parse_rustc_z_ls(stdout: &str) -> Result<Vec<&str>> {
     Ok(dep_names)
 }
 
+/// Whether `line` is rustc's `--json=artifacts` notification for a `.rmeta`.
+pub fn is_rmeta_artifact_notification(line: &[u8]) -> bool {
+    // Cheap reject before parsing as most stderr lines are diagnostics.
+    if memchr::memmem::find(line, b".rmeta").is_none() {
+        return false;
+    }
+    #[derive(serde::Deserialize)]
+    struct ArtifactNotification<'a> {
+        // `Cow` as Windows path may need escapes
+        #[serde(borrow)]
+        artifact: std::borrow::Cow<'a, str>,
+    }
+    serde_json::from_slice::<ArtifactNotification<'_>>(line)
+        .map(|n| n.artifact.ends_with(".rmeta"))
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -2723,12 +3633,104 @@ mod test {
     use itertools::Itertools;
     use std::ffi::OsStr;
     use std::io::{self, Write};
+    use std::mem;
     use std::sync::{Arc, Mutex};
     use test_case::test_case;
 
+    fn empty_dep_info() -> RememberedDepInfo {
+        RememberedDepInfo {
+            inputs: Default::default(),
+            source_files: vec![],
+            source_hashes: vec![],
+            env_deps: vec![],
+            dep_info: String::new(),
+            outputs: vec![],
+        }
+    }
+
+    #[test]
+    fn test_remembered_dep_info_is_bounded_in_bytes() {
+        let entry = |size: usize| RememberedDepInfo {
+            dep_info: "x".repeat(size),
+            ..empty_dep_info()
+        };
+        let mut cache = LruCache::with_meter(1000, RememberedDepInfoSize);
+        cache.insert("first".to_string(), entry(400));
+        cache.insert("second".to_string(), entry(400));
+        // Together they are over the cap, so the least recently used one goes.
+        assert!(cache.get("first").is_none());
+        assert!(cache.get("second").is_some());
+        assert!(cache.size() <= cache.capacity());
+    }
+
+    #[test]
+    fn test_remembered_dep_info_counts_every_field() {
+        let key = "k".to_string();
+        let base = RememberedDepInfoSize.measure(&key, &empty_dep_info());
+        // How much the measure grows with one field holding 400 bytes of content.
+        let grows_by = |edit: fn(&mut RememberedDepInfo)| {
+            let mut value = empty_dep_info();
+            edit(&mut value);
+            RememberedDepInfoSize.measure(&key, &value) - base
+        };
+        assert!(grows_by(|v| v.dep_info = "x".repeat(400)) >= 400);
+        assert!(grows_by(|v| v.source_files = vec![PathBuf::from("s".repeat(400))]) >= 400);
+        assert!(grows_by(|v| v.source_hashes = vec!["h".repeat(400)]) >= 400);
+        assert!(grows_by(|v| v.outputs = vec!["o".repeat(400)]) >= 400);
+        assert!(grows_by(|v| v.inputs.0 = vec!["e".repeat(400)]) >= 400);
+        assert!(
+            grows_by(|v| v.env_deps =
+                vec![(OsString::from("VAR"), Some(OsString::from("v".repeat(400))))])
+                >= 400
+        );
+        // Each entry in a Vec costs its own header, not only its contents.
+        assert!(grows_by(|v| v.outputs = vec![String::new(); 10]) >= 10 * mem::size_of::<String>());
+    }
+
+    #[test]
+    fn test_dep_info_key_separates_cwd_components() {
+        let key = |cwd: &str| dep_info_key(&[], "1.0", &[], Path::new(cwd), &[]);
+        assert_eq!(key("crates/payments/auth"), key("crates/payments/auth"));
+        assert_ne!(key("crates/payments/auth"), key("cratespaym/ent/sauth"));
+    }
+
+    #[test]
+    fn rust_dist_toolchain_weak_key_tracks_sysroot_path() {
+        let mut base = Digest::new();
+        base.update(b"same-toolchain-contents");
+
+        let first = rust_dist_toolchain_weak_key(&base, Path::new("toolchains/first"));
+        let repeated = rust_dist_toolchain_weak_key(&base, Path::new("toolchains/first"));
+        let second = rust_dist_toolchain_weak_key(&base, Path::new("toolchains/second"));
+
+        assert_eq!(first, repeated);
+        assert_ne!(first, second);
+    }
+
     fn _parse_arguments(arguments: &[String]) -> CompilerArguments<ParsedArguments> {
         let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
-        parse_arguments(&arguments, ".".as_ref())
+        parse_arguments(&arguments, ".".as_ref(), &[], TEST_HOST)
+    }
+
+    /// A lib compile, with `-C incremental=<dir>` when `dir` is given.
+    fn lib_args(dir: Option<&str>) -> Vec<OsString> {
+        let mut args = [
+            "--emit",
+            "link",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        if let Some(dir) = dir {
+            args.extend(["-C".into(), format!("incremental={dir}").into()]);
+        }
+        args
     }
 
     macro_rules! parses {
@@ -2759,6 +3761,55 @@ host: x86_64-unknown-linux-gnu
 release: 1.66.1
 LLVM version: 15.0.2
 "#;
+
+    #[test]
+    fn test_parse_arguments_dep_info_and_gcno_names_follow_extension() {
+        // rustc replaces the extension of the crate-name plus extra-filename.
+        let h = parses!(
+            "--emit",
+            "link,dep-info",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "answer",
+            "--crate-type",
+            "lib",
+            "-C",
+            "extra-filename=-1.2.3"
+        );
+        assert_eq!(h.dep_info.unwrap().to_str(), Some("answer-1.2.d"));
+        // rustc accepts underscores in -C option names too.
+        let h = parses!(
+            "--emit",
+            "link,dep-info",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "answer",
+            "--crate-type",
+            "lib",
+            "-C",
+            "extra_filename=-abc"
+        );
+        assert_eq!(h.dep_info.unwrap().to_str(), Some("answer-abc.d"));
+        let h = parses!(
+            "--emit",
+            "link",
+            "-Zprofile",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "answer",
+            "--crate-type",
+            "lib",
+            "-C",
+            "extra-filename=-1.2.3"
+        );
+        assert_eq!(h.gcno.unwrap().to_str(), Some("answer-1.2.gcno"));
+    }
 
     #[test]
     #[allow(clippy::cognitive_complexity)]
@@ -2931,32 +3982,220 @@ LLVM version: 15.0.2
     }
 
     #[test]
+    fn test_parse_arguments_non_cacheable_crate_types_are_deterministic() {
+        let result = fails!(
+            "--emit",
+            "link",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "proc-macro,bin"
+        );
+        assert_eq!(
+            result,
+            CompilerArguments::CannotCache("crate-type", Some("bin,proc-macro".to_string()))
+        );
+    }
+
+    const TEST_HOST: &str = "x86_64-unknown-linux-gnu";
+
+    /// The arguments cargo passes to rustc for a crate of `crate_type`.
+    fn crate_args(crate_type: &str, linker: Option<&str>, extra: &[&str]) -> Vec<OsString> {
+        let mut args = vec![
+            "--emit",
+            "dep-info,link",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            crate_type,
+            "--extern",
+            "proc_macro",
+        ];
+        let linker = linker.map(|linker| format!("linker={linker}"));
+        if let Some(linker) = &linker {
+            args.extend(["-C", linker]);
+        }
+        args.extend(extra);
+        args.into_iter().map(OsString::from).collect()
+    }
+
+    fn proc_macro_args(extra: &[&str]) -> Vec<OsString> {
+        crate_args("proc-macro", Some("linker"), extra)
+    }
+
+    fn proc_macro_env(f: &TestFixture) -> Vec<(OsString, OsString)> {
+        vec![
+            ("PATH".into(), f.tempdir.path().into()),
+            ("SCCACHE_CACHE_PROC_MACROS".into(), "1".into()),
+        ]
+    }
+
+    #[test]
+    fn test_parse_arguments_proc_macro() {
+        let f = TestFixture::new();
+        let env_vars = proc_macro_env(&f);
+        let parse_on = |args: &[OsString], env_vars: &[(OsString, OsString)], host: &str| {
+            parse_arguments(args, f.tempdir.path(), env_vars, host)
+        };
+        let parse = |extra: &[&str]| parse_on(&proc_macro_args(extra), &env_vars, TEST_HOST);
+        assert_eq!(
+            parse_on(&proc_macro_args(&[]), &env_vars[..1], TEST_HOST),
+            CompilerArguments::CannotCache("crate-type", Some("proc-macro".to_owned()))
+        );
+        assert_eq!(
+            parse(&[]),
+            CompilerArguments::CannotCache("proc-macro linker", Some("linker".to_owned()))
+        );
+        let linker = f.mk_bin("linker").unwrap();
+        match parse(&[]) {
+            CompilerArguments::Ok(a) => {
+                assert!(a.crate_types.proc_macro);
+                // `mk_bin` canonicalizes, `which_in` doesn't: `/var` -> `/private/var` on
+                // macOS, the short names and `\\?\` prefix on Windows.
+                let found = a.linker.expect("linker").canonicalize().unwrap();
+                assert_eq!(found, linker.canonicalize().unwrap());
+            }
+            o => panic!("Got unexpected parse result: {:?}", o),
+        }
+        assert!(matches!(
+            parse(&["-l", "static=bar"]),
+            CompilerArguments::Ok(_)
+        ));
+        for lib in ["bar", "dylib=bar", "static:-bundle=bar"] {
+            assert_eq!(
+                parse(&["-l", lib]),
+                CompilerArguments::CannotCache("proc-macro native library", Some("bar".to_owned()))
+            );
+        }
+        for (flag, value) in [
+            ("link-arg=-lbar", "-lbar"),
+            ("link-args=-lbar -lbaz", "-lbar -lbaz"),
+        ] {
+            assert_eq!(
+                parse(&["-C", flag]),
+                CompilerArguments::CannotCache("proc-macro link-arg", Some(value.to_owned()))
+            );
+        }
+
+        // The default linker depends on rustc's host, not on sccache's.
+        let default_linker = crate_args("proc-macro", None, &[]);
+        assert_eq!(
+            parse_on(&default_linker, &env_vars, "x86_64-pc-windows-msvc"),
+            CompilerArguments::CannotCache("proc-macro linker", Some("default".to_owned()))
+        );
+        assert_eq!(
+            parse_on(&default_linker, &env_vars, TEST_HOST),
+            CompilerArguments::CannotCache("proc-macro linker", Some("cc".to_owned()))
+        );
+        f.mk_bin("cc").unwrap();
+        assert!(matches!(
+            parse_on(&default_linker, &env_vars, TEST_HOST),
+            CompilerArguments::Ok(_)
+        ));
+        assert!(matches!(
+            parse_on(&default_linker, &env_vars, "x86_64-pc-windows-gnu"),
+            CompilerArguments::Ok(_)
+        ));
+
+        // Only `proc_macro` comes from the sysroot, other crates need a path to be hashed.
+        assert!(matches!(
+            parse(&["--extern", "bar"]),
+            CompilerArguments::CannotCache("argument parse", _)
+        ));
+        // Only proc-macros: other linked crates still go uncached.
+        assert_eq!(
+            parse_on(
+                &crate_args("bin", Some("linker"), &[]),
+                &env_vars,
+                TEST_HOST
+            ),
+            CompilerArguments::CannotCache("crate-type", Some("bin".to_owned()))
+        );
+    }
+
+    #[test]
+    fn test_hash_key_proc_macro_linker() {
+        let f = TestFixture::new();
+        f.mk_bin("linker").unwrap();
+        // `RUN` is in the dep-info key only, so each list of outputs is found anew.
+        let result = |linker: &'static [u8], file_names: &[&str]| {
+            let mut env_vars = proc_macro_env(&f);
+            env_vars.push(("RUN".into(), file_names[0].into()));
+            hash_result_with_outputs(
+                &f,
+                &proc_macro_args(&[]),
+                &env_vars,
+                &[],
+                |root| {
+                    fs::create_dir_all(root.join("out"))?;
+                    mk_bin_contents(root, "linker", |mut f| f.write_all(linker))?;
+                    Ok(())
+                },
+                MockStorage::new(None, false),
+                file_names,
+            )
+        };
+        let res = result(b"v1", &["libfoo.so"]);
+        let (_, dist_command, cacheable) = res
+            .compilation
+            .generate_compile_commands(&mut dist::PathTransformer::new(), false)
+            .unwrap();
+        assert!(dist_command.is_none());
+        assert_eq!(cacheable, Cacheable::Yes);
+        assert_eq!(result(b"v1", &["libfoo.so"]).key, res.key);
+        assert_ne!(result(b"v2", &["libfoo.so"]).key, res.key);
+
+        let res = result(b"v1", &["foo.dll"]);
+        let mut outputs: Vec<_> = res
+            .compilation
+            .outputs()
+            .map(|o| (o.key, o.optional))
+            .collect();
+        outputs.sort();
+        assert_eq!(
+            outputs,
+            [
+                ("foo.dll", false),
+                ("foo.dll.exp", true),
+                ("foo.dll.lib", true),
+                ("foo.pdb", true)
+            ]
+            .map(|(key, optional)| (key.to_owned(), optional))
+        );
+    }
+
+    #[test]
     fn test_parse_arguments_incremental() {
-        parses!(
-            "--emit",
-            "link",
-            "foo.rs",
-            "--out-dir",
-            "out",
-            "--crate-name",
-            "foo",
-            "--crate-type",
-            "lib"
+        let parse = |dir: Option<&str>, var: &str, val: &str| {
+            let env_vars = [(var.into(), val.into())];
+            parse_arguments(&lib_args(dir), ".".as_ref(), &env_vars, TEST_HOST)
+        };
+        assert!(matches!(parse(None, "", ""), CompilerArguments::Ok(_)));
+        let cannot_cache = CompilerArguments::CannotCache("incremental", None);
+        for val in ["", "0", "1", "true", "Cache"] {
+            assert_eq!(
+                parse(Some("/foo"), "SCCACHE_ALLOW_INCREMENTAL", val),
+                cannot_cache
+            );
+        }
+        match parse(Some("/foo"), "SCCACHE_ALLOW_INCREMENTAL", "cache") {
+            CompilerArguments::Ok(a) => assert!(a.arguments.iter().any(is_incremental_arg)),
+            o => panic!("Got unexpected parse result: {:?}", o),
+        }
+        // The client reads it with `env::var`, which ignores case on Windows.
+        assert_eq!(
+            matches!(
+                parse(Some("/foo"), "sccache_allow_incremental", "cache"),
+                CompilerArguments::Ok(_)
+            ),
+            cfg!(windows)
         );
-        let r = fails!(
-            "--emit",
-            "link",
-            "foo.rs",
-            "--out-dir",
-            "out",
-            "--crate-name",
-            "foo",
-            "--crate-type",
-            "lib",
-            "-C",
-            "incremental=/foo"
-        );
-        assert_eq!(r, CompilerArguments::CannotCache("incremental", None));
     }
 
     #[test]
@@ -3015,6 +4254,65 @@ LLVM version: 15.0.2
             "--out-dir",
             "out"
         );
+    }
+
+    /// `-l` reaches rustc as it was given. In particular a library without a kind must not
+    /// become `dylib`: rustc picks the kind per target (e.g. static with `crt-static`).
+    #[test_case("bar" ; "without kind")]
+    #[test_case("static=bar" ; "static kind")]
+    #[test_case("static:-bundle=bar" ; "static with modifiers")]
+    #[test_case("dylib=bar" ; "dylib")]
+    fn test_parse_arguments_link_library_is_passed_unchanged(lib: &str) {
+        let h = parses!(
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+            "--emit",
+            "link",
+            "-l",
+            lib,
+            "foo.rs",
+            "--out-dir",
+            "out"
+        );
+        let arguments: Vec<OsString> = h
+            .arguments
+            .iter()
+            .flat_map(|arg| arg.iter_os_strings())
+            .collect();
+        let position = arguments.iter().position(|arg| arg == "-l").unwrap();
+        assert_eq!(arguments[position + 1], lib);
+    }
+
+    #[test_case("static", true ; "without modifiers")]
+    #[test_case("static:+bundle", true ; "with bundle")]
+    #[test_case("static:+whole-archive", true ; "with whole-archive")]
+    #[test_case("static:-bundle", false ; "without bundle")]
+    #[test_case("static:+whole-archive,-bundle", false ; "with whole-archive, without bundle")]
+    #[test_case("static:-bundle,+whole-archive", false ; "without bundle, with whole-archive")]
+    #[test_case("dylib", false ; "dylib, without modifiers")]
+    #[test_case("dylib:+as-needed", false ; "dylib, with as-needed")]
+    fn test_parse_arguments_static_lib_with_link_modifiers(kind: &str, hashed: bool) {
+        let f = TestFixture::new();
+        let lib = f.touch("libbar.a").unwrap();
+        let h = parses!(
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+            "--emit",
+            "link",
+            "-L",
+            format!("native={}", lib.parent().unwrap().display()),
+            "-l",
+            format!("{kind}=bar"),
+            "foo.rs",
+            "--out-dir",
+            "out"
+        );
+        let expected = if hashed { vec![lib] } else { vec![] };
+        assert_eq!(h.staticlibs, expected);
     }
 
     #[test]
@@ -3225,6 +4523,121 @@ bar.rs:
     }
 
     #[test]
+    fn test_parse_env_dep_info_unescapes() {
+        let deps = "# env-dep:OUT_DIR=C:\\\\dir\\\\out\n# env-dep:X=a\\nb\\rc=d\n# env-dep:Y\n";
+        assert_eq!(
+            parse_env_dep_info(deps),
+            [
+                ("OUT_DIR".into(), Some(r"C:\dir\out".into())),
+                ("X".into(), Some("a\nb\rc=d".into())),
+                ("Y".into(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_dep_info_with_targets() {
+        // What `rustc --emit dep-info -o /tmp/x/deps.d` writes.
+        let deps = "/tmp/x/deps.d: src/lib.rs src/../LICENSE
+
+src/lib.rs:
+src/../LICENSE:
+
+# env-dep:FOO=bar
+# env-dep:BAZ
+";
+        let targets = [
+            Path::new("out/foo-abc.d"),
+            Path::new("out/libfoo-abc.rlib"),
+            Path::new("out/libfoo-abc.rmeta"),
+        ];
+        assert_eq!(
+            dep_info_with_targets(deps, targets, []).unwrap(),
+            "out/foo-abc.d: src/lib.rs src/../LICENSE
+
+out/libfoo-abc.rlib: src/lib.rs src/../LICENSE
+
+out/libfoo-abc.rmeta: src/lib.rs src/../LICENSE
+
+src/lib.rs:
+src/../LICENSE:
+
+# env-dep:FOO=bar
+# env-dep:BAZ
+"
+        );
+    }
+
+    #[test]
+    fn test_dep_info_with_targets_does_not_escape_targets() {
+        let deps = "/tmp/x/deps.d: a\\ b.rs\n\na\\ b.rs:\n";
+        assert_eq!(
+            dep_info_with_targets(deps, [Path::new("out dir/foo.d")], []).unwrap(),
+            "out dir/foo.d: a\\ b.rs\n\na\\ b.rs:\n"
+        );
+    }
+
+    #[test]
+    fn test_dep_info_with_targets_extra_prerequisites() {
+        let deps = "/tmp/x/deps.d: src/lib.rs\n\nsrc/lib.rs:\n\n# env-dep:FOO=a: b\n";
+        assert_eq!(
+            dep_info_with_targets(
+                deps,
+                [Path::new("out/foo.d"), Path::new("out/libfoo.rlib")],
+                [Path::new("/toolchains/my rust.tar.gz")],
+            )
+            .unwrap(),
+            "out/foo.d: /toolchains/my\\ rust.tar.gz src/lib.rs
+
+out/libfoo.rlib: /toolchains/my\\ rust.tar.gz src/lib.rs
+
+/toolchains/my\\ rust.tar.gz:
+src/lib.rs:
+
+# env-dep:FOO=a: b
+"
+        );
+    }
+
+    #[test]
+    fn test_dep_info_with_targets_requires_a_rule() {
+        let err = dep_info_with_targets("", [Path::new("foo.d")], []).unwrap_err();
+        assert_eq!(err.to_string(), "dep-info written by rustc is empty");
+        let err = dep_info_with_targets("# env-dep:FOO\n", [Path::new("foo.d")], []).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "dep-info does not start with a `<target>: <prerequisites>` rule; \
+             its first line is \"# env-dep:FOO\""
+        );
+        let long = format!("{}\n", "x".repeat(300));
+        let err = dep_info_with_targets(&long, [Path::new("foo.d")], []).unwrap_err();
+        assert!(
+            err.to_string()
+                .ends_with(&format!("\"{}...\"", "x".repeat(200)))
+        );
+    }
+
+    // mozilla/sccache#2945
+    #[test]
+    fn test_dep_info_with_targets_omit_d_target() {
+        // What `rustc -Zdep-info-omit-d-target --emit dep-info -o deps.d` writes.
+        let deps = "src/lib.rs:\nsrc/a\\ b.rs:\n\n# env-dep:FOO=bar\n";
+        assert_eq!(
+            dep_info_with_targets(deps, [Path::new("foo.d"), Path::new("libfoo.rlib")], [])
+                .unwrap(),
+            "foo.d: src/lib.rs src/a\\ b.rs
+
+libfoo.rlib: src/lib.rs src/a\\ b.rs
+
+src/lib.rs:
+src/a\\ b.rs:
+
+# env-dep:FOO=bar
+"
+        );
+    }
+
+    #[test]
     fn test_parse_dep_info_with_escaped_spaces() {
         let deps = r#"foo: baz.rs abc\ def.rs
 
@@ -3361,6 +4774,36 @@ proc_macro false
 
     #[cfg(feature = "dist-client")]
     #[test]
+    fn test_parse_rustc_z_ls_modern_no_hash_suffix() {
+        // Modern rustc (1.75+) prints extended metadata per dep line:
+        //   N libname[-hash] hash HASH host_hash ... kind ... public
+        // Crates without a -HASH suffix (as observed for crc_fast) appear as:
+        //   N crc_fast hash 05bce6... host_hash None kind Unconditional public
+        // The parser must extract just "crc_fast", not the entire trailing
+        // metadata, so that RustInputsPackager can match it against rmeta
+        // files in crate_link_paths.
+        let output = "Crate info:
+name xai_file_utils
+hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
+=External Dependencies=
+1 std-453218b5e9634890 hash c76be37888b32288681053863554e618 host_hash None kind Unconditional public
+2 core-5f5c0031517c19c4 hash 4e0d60221dfd8f9efa10e2a33c921b61 host_hash None kind Unconditional public
+3 crc_fast hash 05bce60290e56777e3ae6d3ddcc01e6c host_hash None kind Unconditional public
+4 crc-8c7d86e779319534 hash 49e85fac7c830ee1def0dd1674e740b0 host_hash None kind Unconditional public
+5 aws_sdk_s3-c49a342c963fe6e9 hash 119191ef3d4a8059aee3abebc4c4b5bf host_hash None kind Unconditional public
+
+";
+        let res = parse_rustc_z_ls(output).expect("modern rustc -Z ls output should parse");
+        assert_eq!(res.len(), 5);
+        assert_eq!(res[0], "std");
+        assert_eq!(res[1], "core");
+        assert_eq!(res[2], "crc_fast");
+        assert_eq!(res[3], "crc");
+        assert_eq!(res[4], "aws_sdk_s3");
+    }
+
+    #[cfg(feature = "dist-client")]
+    #[test]
     fn test_rlib_dep_reader_call() {
         let mut env_vars = vec![];
         if let Some(rustup_home) = std::env::var_os("RUSTUP_HOME") {
@@ -3436,7 +4879,30 @@ proc_macro false
         );
     }
 
+    /// What rustc writes for an env-dep value.
+    fn escape_dep_env(val: &OsStr) -> String {
+        val.to_str()
+            .unwrap()
+            .replace('\\', r"\\")
+            .replace('\n', r"\n")
+            .replace('\r', r"\r")
+    }
+
+    /// rustc's runs for the cache key must not touch the incremental directory.
+    fn assert_no_incremental_dir(args: &[OsString]) {
+        let incremental = |a: &OsString| a.to_string_lossy().starts_with("incremental=");
+        assert!(!args.iter().any(incremental), "{args:?}");
+    }
+
     fn mock_dep_info(creator: &Arc<Mutex<MockCommandCreator>>, dep_srcs: &[&str]) {
+        mock_dep_info_with_env(creator, dep_srcs, &[]);
+    }
+
+    fn mock_dep_info_with_env(
+        creator: &Arc<Mutex<MockCommandCreator>>,
+        dep_srcs: &[&str],
+        env_deps: &[(&str, Option<OsString>)],
+    ) {
         // Mock the `rustc --emit=dep-info` process by writing
         // a dep-info file.
         let mut sorted_deps = dep_srcs
@@ -3444,7 +4910,21 @@ proc_macro false
             .map(|s| (*s).to_string())
             .collect::<Vec<String>>();
         sorted_deps.sort();
+        // rustc writes `NAME` for a variable that was unset and `NAME=` for an empty one.
+        let env_deps = env_deps
+            .iter()
+            .map(|(var, val)| match val {
+                Some(val) => format!("# env-dep:{var}={}", escape_dep_env(val)),
+                None => format!("# env-dep:{var}"),
+            })
+            .collect::<Vec<String>>();
         next_command_calls(creator, move |args| {
+            // A long command line comes as a response file, see `arguments_for_spawn`.
+            let args: Vec<OsString> = ExpandResponseFile::new(Path::new(""), args).collect();
+            assert_no_incremental_dir(&args);
+            // rustc warns that `-o` makes it ignore extra-filename.
+            let extra = |a: &OsString| a.to_string_lossy().starts_with("extra-filename=");
+            assert!(!args.iter().any(extra), "{args:?}");
             let mut dep_info_path = None;
             let mut it = args.iter();
             while let Some(a) = it.next() {
@@ -3459,20 +4939,21 @@ proc_macro false
             for d in sorted_deps.iter() {
                 writeln!(f, "{}:", d)?;
             }
+            for e in env_deps.iter() {
+                writeln!(f, "{}", e)?;
+            }
             Ok(MockChild::new(exit_status(0), "", ""))
         });
     }
 
     fn mock_file_names(creator: &Arc<Mutex<MockCommandCreator>>, filenames: &[&str]) {
         // Mock the `rustc --print=file-names` process output.
-        next_command(
-            creator,
-            Ok(MockChild::new(
-                exit_status(0),
-                filenames.iter().join("\n"),
-                "",
-            )),
-        );
+        let stdout = filenames.iter().join("\n");
+        next_command_calls(creator, move |args| {
+            let args: Vec<OsString> = ExpandResponseFile::new(Path::new(""), args).collect();
+            assert_no_incremental_dir(&args);
+            Ok(MockChild::new(exit_status(0), stdout.clone(), ""))
+        });
     }
 
     #[test_case(true ; "with preprocessor cache")]
@@ -3508,7 +4989,10 @@ proc_macro false
             host: "x86-64-unknown-unknown-unknown".to_owned(),
             version: TEST_RUSTC_VERSION.to_string(),
             sysroot: f.tempdir.path().join("sysroot"),
+            #[cfg(feature = "dist-client")]
+            target_libdir: f.tempdir.path().join("sysroot/lib/rustlib/fake-target/lib"),
             compiler_shlibs_digests: vec![FAKE_DIGEST.to_owned()],
+            dist_archive: None,
             #[cfg(feature = "dist-client")]
             rlib_dep_reader: None,
             parsed_args: ParsedArguments {
@@ -3534,14 +5018,15 @@ proc_macro false
                 crate_types: CrateTypes {
                     rlib: true,
                     staticlib: false,
+                    proc_macro: false,
                 },
                 dep_info: None,
                 emit,
                 color_mode: ColorMode::Auto,
                 has_json: false,
-                profile: None,
                 gcno: None,
                 target_json: None,
+                linker: None,
             },
         });
         let creator = new_creator();
@@ -3563,6 +5048,22 @@ proc_macro false
                     ),
                     (
                         OsString::from("CARGO_BUILD_JOBS"),
+                        OsString::from("ignored"),
+                    ),
+                    (
+                        OsString::from("CARGO_TARGET_DIR"),
+                        OsString::from("ignored"),
+                    ),
+                    (
+                        OsString::from("CARGO_BUILD_BUILD_DIR"),
+                        OsString::from("ignored"),
+                    ),
+                    (
+                        OsString::from("CARGO_TRIM_PATHS_SCOPE"),
+                        OsString::from("ignored"),
+                    ),
+                    (
+                        OsString::from("CARGO_TRIM_PATHS_REMAP"),
                         OsString::from("ignored"),
                     ),
                 ]
@@ -3610,6 +5111,252 @@ proc_macro false
         assert_eq!(out, vec!["foo.a", "foo.rlib", "foo.rmeta"]);
     }
 
+    #[test]
+    fn test_generate_hash_key_reuses_dep_info() {
+        drop(env_logger::try_init());
+        let f = TestFixture::new();
+        for s in ["foo.rs", "bar.rs", "bar.rlib"] {
+            f.touch(s).unwrap();
+        }
+        let hasher = || {
+            Box::new(RustHasher {
+                executable: "rustc".into(),
+                host: "x86-64-unknown-unknown-unknown".to_owned(),
+                version: TEST_RUSTC_VERSION.to_string(),
+                sysroot: f.tempdir.path().join("sysroot"),
+                #[cfg(feature = "dist-client")]
+                target_libdir: f.tempdir.path().join("sysroot/lib/rustlib/fake-target/lib"),
+                compiler_shlibs_digests: vec!["abcd1234".to_owned()],
+                dist_archive: None,
+                #[cfg(feature = "dist-client")]
+                rlib_dep_reader: None,
+                parsed_args: ParsedArguments {
+                    arguments: vec![Argument::Raw("a".into())],
+                    output_dir: "foo/".into(),
+                    externs: vec!["bar.rlib".into()],
+                    crate_link_paths: vec![],
+                    staticlibs: vec![],
+                    crate_name: "foo".into(),
+                    crate_types: CrateTypes {
+                        rlib: true,
+                        staticlib: false,
+                        proc_macro: false,
+                    },
+                    dep_info: None,
+                    emit: ["link".to_string()].into_iter().collect(),
+                    color_mode: ColorMode::Auto,
+                    has_json: false,
+                    gcno: None,
+                    target_json: None,
+                    linker: None,
+                },
+            })
+        };
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle().clone();
+        let creator = new_creator();
+        let key = |env: &str| {
+            hasher()
+                .generate_hash_key(
+                    &creator,
+                    f.tempdir.path().to_owned(),
+                    vec![(OsString::from("FOO"), OsString::from(env))],
+                    false,
+                    &pool,
+                    false,
+                    Arc::new(MockStorage::new(None, false)),
+                    CacheControl::Default,
+                )
+                .wait()
+                .unwrap()
+                .key
+        };
+
+        let rustc_runs = |key: &dyn Fn() -> String| {
+            mock_dep_info(&creator, &["foo.rs", "bar.rs"]);
+            mock_file_names(&creator, &["foo.rlib"]);
+            let k = key();
+            assert_eq!(creator.lock().unwrap().children.len(), 0);
+            k
+        };
+
+        let first = rustc_runs(&|| key("1"));
+        // Nothing queued: running rustc again would panic.
+        assert_eq!(key("1"), first);
+
+        // A source file changed: rustc runs again, and the key changes.
+        fs::write(f.tempdir.path().join("foo.rs"), b"fn main() {}").unwrap();
+        let edited = rustc_runs(&|| key("1"));
+        assert_ne!(edited, first);
+        assert_eq!(key("1"), edited);
+
+        // So does an extern.
+        fs::write(f.tempdir.path().join("bar.rlib"), b"changed").unwrap();
+        let relinked = rustc_runs(&|| key("1"));
+        assert_ne!(relinked, edited);
+        assert_eq!(key("1"), relinked);
+
+        // And the environment, even a variable the cache key does not use.
+        rustc_runs(&|| key("2"));
+        assert_eq!(key("2"), key("2"));
+    }
+
+    #[test]
+    fn test_generate_hash_key_dep_info() {
+        let f = TestFixture::new();
+        f.touch("foo.rs").unwrap();
+        fs::create_dir(f.tempdir.path().join("out")).unwrap();
+        let emit = ["dep-info", "link", "metadata"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut hasher = Box::new(RustHasher {
+            executable: "rustc".into(),
+            host: "x86-64-unknown-unknown-unknown".to_owned(),
+            version: TEST_RUSTC_VERSION.to_string(),
+            sysroot: f.tempdir.path().join("sysroot"),
+            #[cfg(feature = "dist-client")]
+            target_libdir: f.tempdir.path().join("sysroot/lib/rustlib/fake-target/lib"),
+            compiler_shlibs_digests: vec![],
+            dist_archive: Some("/toolchains/rust.tar.gz".into()),
+            #[cfg(feature = "dist-client")]
+            rlib_dep_reader: None,
+            parsed_args: ParsedArguments {
+                arguments: vec![Argument::WithValue(
+                    "-C",
+                    ArgData::CodeGen(ArgCodegen {
+                        opt: "extra-filename".to_owned(),
+                        value: Some("-abc".to_owned()),
+                    }),
+                    ArgDisposition::Separated,
+                )],
+                output_dir: "out".into(),
+                externs: vec![],
+                crate_link_paths: vec![],
+                staticlibs: vec![],
+                crate_name: "foo".into(),
+                crate_types: CrateTypes {
+                    rlib: true,
+                    staticlib: false,
+                    proc_macro: false,
+                },
+                dep_info: Some("foo-abc.d".into()),
+                emit,
+                color_mode: ColorMode::Auto,
+                has_json: false,
+                gcno: None,
+                target_json: None,
+                linker: None,
+            },
+        });
+        let creator = new_creator();
+        mock_dep_info(&creator, &["foo.rs"]);
+        mock_file_names(&creator, &["libfoo-abc.rlib"]);
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle().clone();
+        let res = hasher
+            .generate_hash_key(
+                &creator,
+                f.tempdir.path().to_owned(),
+                vec![],
+                false,
+                &pool,
+                false,
+                Arc::new(MockStorage::new(None, false)),
+                CacheControl::Default,
+            )
+            .wait()
+            .unwrap();
+
+        let mut out = res.compilation.outputs().map(|k| k.key).collect::<Vec<_>>();
+        out.sort();
+        assert_eq!(out, ["libfoo-abc.rlib", "libfoo-abc.rmeta"]);
+        let out_dir = Path::new("out");
+        assert_eq!(
+            fs::read_to_string(f.tempdir.path().join("out/foo-abc.d")).unwrap(),
+            format!(
+                "{d}: /toolchains/rust.tar.gz foo.rs
+
+{rlib}: /toolchains/rust.tar.gz foo.rs
+
+{rmeta}: /toolchains/rust.tar.gz foo.rs
+
+/toolchains/rust.tar.gz:
+foo.rs:
+",
+                d = out_dir.join("foo-abc.d").display(),
+                rlib = out_dir.join("libfoo-abc.rlib").display(),
+                rmeta = out_dir.join("libfoo-abc.rmeta").display(),
+            )
+        );
+    }
+
+    #[test]
+    fn test_generate_hash_key_profile_use() {
+        // The profile is an input: rustc lists it in its dep-info, which is how its
+        // contents reach the key. As an output it was rewritten on every cache hit, and
+        // the new mtime made cargo rebuild every crate that had read it.
+        let f = TestFixture::new();
+        f.touch("foo.rs").unwrap();
+        let key_and_outputs = |profile: &[u8]| {
+            create_file(f.tempdir.path(), "merged.profdata", |mut f| {
+                f.write_all(profile)
+            })
+            .unwrap();
+            let parsed_args = parses!(
+                "--emit",
+                "link",
+                "foo.rs",
+                "--out-dir",
+                "out",
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "lib",
+                "-C",
+                "profile-use=merged.profdata"
+            );
+            let mut hasher = Box::new(RustHasher {
+                executable: "rustc".into(),
+                host: "x86-64-unknown-unknown-unknown".to_owned(),
+                version: TEST_RUSTC_VERSION.to_string(),
+                sysroot: f.tempdir.path().join("sysroot"),
+                #[cfg(feature = "dist-client")]
+                target_libdir: f.tempdir.path().join("sysroot/lib/rustlib/fake-target/lib"),
+                compiler_shlibs_digests: vec![],
+                dist_archive: None,
+                #[cfg(feature = "dist-client")]
+                rlib_dep_reader: None,
+                parsed_args,
+            });
+            let creator = new_creator();
+            mock_dep_info(&creator, &["foo.rs", "merged.profdata"]);
+            mock_file_names(&creator, &["libfoo.rlib"]);
+            let runtime = single_threaded_runtime();
+            let pool = runtime.handle().clone();
+            let res = hasher
+                .generate_hash_key(
+                    &creator,
+                    f.tempdir.path().to_owned(),
+                    vec![],
+                    false,
+                    &pool,
+                    false,
+                    Arc::new(MockStorage::new(None, false)),
+                    CacheControl::Default,
+                )
+                .wait()
+                .unwrap();
+            let outputs = res.compilation.outputs().map(|k| k.key).collect::<Vec<_>>();
+            (res.key, outputs)
+        };
+
+        let (key, outputs) = key_and_outputs(b"one profile");
+        assert_eq!(outputs, ["libfoo.rlib"]);
+        assert_eq!(key, key_and_outputs(b"one profile").0);
+        assert_ne!(key, key_and_outputs(b"another profile").0);
+    }
+
     fn hash_key<F>(
         f: &TestFixture,
         args: &[&'static str],
@@ -3620,8 +5367,72 @@ proc_macro false
     where
         F: Fn(&Path) -> Result<()>,
     {
-        let oargs = args.iter().map(OsString::from).collect::<Vec<OsString>>();
-        let parsed_args = match parse_arguments(&oargs, f.tempdir.path()) {
+        hash_key_with(
+            f,
+            args,
+            env_vars,
+            &[],
+            pre_func,
+            MockStorage::new(None, preprocessor_cache_mode),
+        )
+    }
+
+    fn hash_key_with<A, F>(
+        f: &TestFixture,
+        args: &[A],
+        env_vars: &[(OsString, OsString)],
+        env_deps: &[(&str, Option<OsString>)],
+        pre_func: F,
+        storage: MockStorage,
+    ) -> String
+    where
+        A: AsRef<OsStr>,
+        F: Fn(&Path) -> Result<()>,
+    {
+        hash_result_with(f, args, env_vars, env_deps, pre_func, storage).key
+    }
+
+    fn hash_result_with<A, F>(
+        f: &TestFixture,
+        args: &[A],
+        env_vars: &[(OsString, OsString)],
+        env_deps: &[(&str, Option<OsString>)],
+        pre_func: F,
+        storage: MockStorage,
+    ) -> HashResult<Arc<Mutex<MockCommandCreator>>>
+    where
+        A: AsRef<OsStr>,
+        F: Fn(&Path) -> Result<()>,
+    {
+        hash_result_with_outputs(
+            f,
+            args,
+            env_vars,
+            env_deps,
+            pre_func,
+            storage,
+            &["foo.rlib"],
+        )
+    }
+
+    fn hash_result_with_outputs<A, F>(
+        f: &TestFixture,
+        args: &[A],
+        env_vars: &[(OsString, OsString)],
+        env_deps: &[(&str, Option<OsString>)],
+        pre_func: F,
+        storage: MockStorage,
+        file_names: &[&str],
+    ) -> HashResult<Arc<Mutex<MockCommandCreator>>>
+    where
+        A: AsRef<OsStr>,
+        F: Fn(&Path) -> Result<()>,
+    {
+        let oargs = args
+            .iter()
+            .map(|a| a.as_ref().to_owned())
+            .collect::<Vec<OsString>>();
+        let parsed_args = match parse_arguments(&oargs, f.tempdir.path(), env_vars, TEST_HOST) {
             CompilerArguments::Ok(parsed_args) => parsed_args,
             o => panic!("Got unexpected parse result: {:?}", o),
         };
@@ -3642,7 +5453,10 @@ proc_macro false
             host: "x86-64-unknown-unknown-unknown".to_owned(),
             version: TEST_RUSTC_VERSION.to_string(),
             sysroot: f.tempdir.path().join("sysroot"),
+            #[cfg(feature = "dist-client")]
+            target_libdir: f.tempdir.path().join("sysroot/lib/rustlib/fake-target/lib"),
             compiler_shlibs_digests: vec![],
+            dist_archive: None,
             #[cfg(feature = "dist-client")]
             rlib_dep_reader: None,
             parsed_args,
@@ -3652,8 +5466,8 @@ proc_macro false
         let runtime = single_threaded_runtime();
         let pool = runtime.handle().clone();
 
-        mock_dep_info(&creator, &["foo.rs"]);
-        mock_file_names(&creator, &["foo.rlib"]);
+        mock_dep_info_with_env(&creator, &["foo.rs"], env_deps);
+        mock_file_names(&creator, file_names);
         hasher
             .generate_hash_key(
                 &creator,
@@ -3662,17 +5476,344 @@ proc_macro false
                 false,
                 &pool,
                 false,
-                Arc::new(MockStorage::new(None, preprocessor_cache_mode)),
+                Arc::new(storage),
                 CacheControl::Default,
             )
             .wait()
             .unwrap()
-            .key
     }
 
     #[allow(clippy::unnecessary_unwrap)]
     fn nothing(_path: &Path) -> Result<()> {
         Ok(())
+    }
+
+    /// `root` the way `Config` normalizes a basedir.
+    fn basedir(root: &Path) -> Vec<u8> {
+        let mut b = root.to_str().unwrap().as_bytes().to_vec();
+        b.push(b'/');
+        if cfg!(windows) {
+            crate::util::normalize_win_path(&b)
+        } else {
+            b
+        }
+    }
+
+    /// The same crate in two checkouts, keyed alike once both roots are basedirs.
+    #[test]
+    fn test_equal_hashes_basedirs() {
+        // The root shows up in the cwd, an argument, a `CARGO_*` variable
+        // and an env-dep (`include!(concat!(env!("OUT_DIR"), ...))`).
+        fn key(f: &TestFixture, outside: &str, basedirs: Vec<Vec<u8>>) -> String {
+            let root = f.tempdir.path();
+            hash_key_with(
+                f,
+                &[
+                    OsString::from("--emit"),
+                    "link".into(),
+                    "foo.rs".into(),
+                    "--out-dir".into(),
+                    "out".into(),
+                    "--crate-name".into(),
+                    "foo".into(),
+                    "--crate-type".into(),
+                    "lib".into(),
+                    "-C".into(),
+                    format!("linker={}", root.join("link").display()).into(),
+                ],
+                &[
+                    ("CARGO_MANIFEST_DIR".into(), root.into()),
+                    ("CARGO_OUTSIDE".into(), outside.into()),
+                ],
+                &[("OUT_DIR", Some(root.join("target").join("out").into()))],
+                nothing,
+                MockStorage::new(None, false).with_basedirs(basedirs),
+            )
+        }
+
+        let a = TestFixture::new();
+        let b = TestFixture::new();
+        let both = vec![basedir(a.tempdir.path()), basedir(b.tempdir.path())];
+        assert_ne!(key(&a, "x", vec![]), key(&b, "x", vec![]));
+        assert_eq!(key(&a, "x", both.clone()), key(&b, "x", both.clone()));
+        // A difference outside the basedirs still counts.
+        assert_ne!(key(&a, "x", both.clone()), key(&b, "y", both));
+        // A basedir nothing lives under leaves the key as it was.
+        let elsewhere = basedir(&std::env::temp_dir().join("sccache-elsewhere"));
+        assert_eq!(key(&a, "x", vec![]), key(&a, "x", vec![elsewhere]));
+    }
+
+    /// `SCCACHE_BASEDIRS` in the compile environment replaces the configured basedirs.
+    #[test]
+    fn test_hash_basedirs_from_compile_env() {
+        fn key(f: &TestFixture, env_basedirs: Option<&OsStr>, configured: Vec<Vec<u8>>) -> String {
+            let root = f.tempdir.path();
+            let mut env_vars: Vec<(OsString, OsString)> =
+                vec![("CARGO_MANIFEST_DIR".into(), root.into())];
+            env_vars.extend(env_basedirs.map(|v| ("SCCACHE_BASEDIRS".into(), v.into())));
+            hash_key_with(
+                f,
+                &[
+                    "--emit",
+                    "link",
+                    "foo.rs",
+                    "--out-dir",
+                    "out",
+                    "--crate-name",
+                    "foo",
+                    "--crate-type",
+                    "lib",
+                ],
+                &env_vars,
+                &[],
+                nothing,
+                MockStorage::new(None, false).with_basedirs(configured),
+            )
+        }
+
+        let a = TestFixture::new();
+        let b = TestFixture::new();
+        let a_root = a.tempdir.path().as_os_str();
+        let b_root = b.tempdir.path().as_os_str();
+        let both = vec![basedir(a.tempdir.path()), basedir(b.tempdir.path())];
+        // Each checkout names only its own root and still shares the key.
+        assert_eq!(key(&a, Some(a_root), vec![]), key(&b, Some(b_root), vec![]));
+        assert_eq!(key(&a, Some(a_root), vec![]), key(&a, None, both.clone()));
+        // An empty value turns the configured basedirs off.
+        assert_ne!(
+            key(&a, Some(OsStr::new("")), both.clone()),
+            key(&b, Some(OsStr::new("")), both.clone())
+        );
+        assert_eq!(
+            key(&a, Some(OsStr::new("")), both.clone()),
+            key(&a, None, vec![])
+        );
+        // A relative path is ignored in favor of the configured basedirs.
+        let relative = Some(OsStr::new("relative"));
+        assert_eq!(key(&a, relative, both.clone()), key(&b, relative, both));
+    }
+
+    #[test]
+    fn test_hash_key_cache_incremental() {
+        let f = TestFixture::new();
+        // `RUN` is in the dep-info key only: a value used before reuses that dep-info.
+        let key_with = |dir: Option<&str>, run: &str, env: &[(&str, &str)]| {
+            let mut env_vars: Vec<(OsString, OsString)> = vec![("RUN".into(), run.into())];
+            env_vars.extend(env.iter().map(|(k, v)| ((*k).into(), (*v).into())));
+            let res = hash_result_with(
+                &f,
+                &lib_args(dir),
+                &env_vars,
+                &[],
+                nothing,
+                MockStorage::new(None, false),
+            );
+            let (command, dist_command, _) = res
+                .compilation
+                .generate_compile_commands(&mut dist::PathTransformer::new(), false)
+                .unwrap();
+            let incremental_arg = dir.map(|dir| OsString::from(format!("incremental={dir}")));
+            assert_eq!(
+                command
+                    .get_arguments()
+                    .into_iter()
+                    .find(|a| a.to_string_lossy().starts_with("incremental=")),
+                incremental_arg
+            );
+            assert_eq!(
+                dist_command.is_some(),
+                cfg!(feature = "dist-client") && dir.is_none()
+            );
+            res.key
+        };
+        let allow = ("SCCACHE_ALLOW_INCREMENTAL", "cache");
+        let key = |dir: Option<&str>, run: &str| key_with(dir, run, &[allow]);
+        let plain = key(None, "1");
+        let incremental = key(Some("/inc/a"), "2");
+        assert_ne!(incremental, plain);
+        assert_eq!(key(Some("/inc/b"), "3"), incremental);
+        // Reusing the dep-info of a non-incremental compile, and the other way around.
+        assert_eq!(key(Some("/inc/c"), "1"), incremental);
+        assert_eq!(key(None, "2"), plain);
+        // The opt-in alone doesn't change the key.
+        assert_eq!(key_with(None, "4", &[]), plain);
+        // `CARGO_INCREMENTAL=1` and the profile's default give different keys.
+        let forced = key_with(Some("/inc/d"), "5", &[allow, ("CARGO_INCREMENTAL", "1")]);
+        assert_ne!(forced, incremental);
+    }
+
+    /// Two workspaces whose Cargo build directories lie outside every basedir (one shared
+    /// `build-dir` per workspace hash) key a build script's `OUT_DIR` alike once any basedir
+    /// is configured, and stay apart without one or without a build directory marker.
+    #[test]
+    fn test_equal_hashes_out_dir_in_cargo_build_root() {
+        fn key(f: &TestFixture, ws: &str, marker: Option<&str>, basedirs: Vec<Vec<u8>>) -> String {
+            let build_root = f.tempdir.path().join(ws);
+            fs::create_dir_all(build_root.join("debug/build/foo-1/out")).unwrap();
+            if let Some(marker) = marker {
+                fs::write(build_root.join(marker), "{}").unwrap();
+            }
+            hash_key_with(
+                f,
+                &[
+                    OsString::from("--emit"),
+                    "link".into(),
+                    "foo.rs".into(),
+                    "--out-dir".into(),
+                    // Relative, so the compile's cwd (the fixture's tempdir) must resolve it.
+                    Path::new(ws).join("debug/deps").into(),
+                    "--crate-name".into(),
+                    "foo".into(),
+                    "--crate-type".into(),
+                    "lib".into(),
+                ],
+                &[],
+                &[(
+                    "OUT_DIR",
+                    Some(build_root.join("debug/build/foo-1/out").into()),
+                )],
+                nothing,
+                MockStorage::new(None, false).with_basedirs(basedirs),
+            )
+        }
+
+        for marker in [".rustc_info.json", CACHEDIR_TAG_FILE_NAME] {
+            let f = TestFixture::new();
+            let key = |ws, basedirs| key(&f, ws, Some(marker), basedirs);
+            assert_ne!(key("ws-a", vec![]), key("ws-b", vec![]));
+            let any = vec![basedir(&f.tempdir.path().join("checkouts"))];
+            assert_eq!(key("ws-a", any.clone()), key("ws-b", any));
+        }
+        let f = TestFixture::new();
+        let any = vec![basedir(&f.tempdir.path().join("checkouts"))];
+        assert_ne!(
+            key(&f, "ws-a", None, any.clone()),
+            key(&f, "ws-b", None, any)
+        );
+    }
+
+    /// `option_env!("Y")` is `None` when `Y` is unset and `Some("")` when it is empty,
+    /// which rustc writes as `# env-dep:Y` and `# env-dep:Y=`. A crate that read it in
+    /// one state must not be served the output of another, whether that is an empty
+    /// value, some other value or one equal to a basedir.
+    #[test]
+    fn test_hash_unset_env_dep_is_keyed_apart() {
+        let f = TestFixture::new();
+        let root = f.tempdir.path().to_owned();
+        // rustc reads `Y` from the environment, so a set `Y` is there too. Without
+        // it both compiles share a dep-info key and the second reuses the first's.
+        let key = |val: Option<OsString>| {
+            let env_vars: Vec<(OsString, OsString)> =
+                val.iter().map(|v| ("Y".into(), v.clone())).collect();
+            hash_key_with(
+                &f,
+                &[
+                    "--emit",
+                    "link",
+                    "foo.rs",
+                    "--out-dir",
+                    "out",
+                    "--crate-name",
+                    "foo",
+                    "--crate-type",
+                    "lib",
+                ],
+                &env_vars,
+                &[("Y", val)],
+                nothing,
+                MockStorage::new(None, false).with_basedirs(vec![basedir(&root)]),
+            )
+        };
+        let unset = key(None);
+        let empty = key(Some("".into()));
+        assert_ne!(unset, empty);
+        assert_ne!(unset, key(Some("x".into())));
+        assert_ne!(unset, key(Some(root.clone().into())));
+        assert_ne!(empty, key(Some("x".into())));
+        // The same state keeps its key.
+        assert_eq!(unset, key(None));
+        assert_eq!(empty, key(Some("".into())));
+    }
+
+    /// SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS keeps a crate that read a listed env-dep keyed
+    /// per checkout; other crates still share their key across checkouts.
+    #[test]
+    fn test_hash_basedirs_verbatim_env_deps() {
+        // `reads` is the name the crate read `CARGO_MANIFEST_DIR` under, if any.
+        fn key(
+            f: &TestFixture,
+            verbatim: Option<(&str, &OsStr)>,
+            reads: Option<&'static str>,
+            basedirs: &[Vec<u8>],
+        ) -> String {
+            let root = f.tempdir.path();
+            let mut env_vars: Vec<(OsString, OsString)> = vec![
+                ("CARGO_MANIFEST_DIR".into(), root.into()),
+                // Keeps the remembered dep-info of the kinds of crate apart.
+                ("READS".into(), reads.unwrap_or_default().into()),
+            ];
+            env_vars.extend(verbatim.map(|(var, v)| (var.into(), v.into())));
+            let mut env_deps = vec![("OUT_DIR", Some(root.join("target").join("out").into()))];
+            env_deps.extend(reads.map(|name| (name, Some(root.into()))));
+            hash_key_with(
+                f,
+                &[
+                    "--emit",
+                    "link",
+                    "foo.rs",
+                    "--out-dir",
+                    "out",
+                    "--crate-name",
+                    "foo",
+                    "--crate-type",
+                    "lib",
+                ],
+                &env_vars,
+                &env_deps,
+                nothing,
+                MockStorage::new(None, false).with_basedirs(basedirs.to_vec()),
+            )
+        }
+
+        let a = TestFixture::new();
+        let b = TestFixture::new();
+        let both = [basedir(a.tempdir.path()), basedir(b.tempdir.path())];
+        const VAR: &str = "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS";
+        let list = OsStr::new(" CARGO_MANIFEST_DIR,,CARGO_MANIFEST_PATH");
+        let names = Some((VAR, list));
+        let reads = Some("CARGO_MANIFEST_DIR");
+        // Unset, the env-dep is stripped and the checkouts share a key.
+        assert_eq!(key(&a, None, reads, &both), key(&b, None, reads, &both));
+        // Listed, a crate that read it is keyed per checkout...
+        assert_ne!(key(&a, names, reads, &both), key(&b, names, reads, &both));
+        // ...one that did not keeps the key it has when unset, as does every crate
+        // without basedirs.
+        assert_eq!(key(&a, names, None, &both), key(&b, None, None, &both));
+        assert_eq!(key(&a, names, reads, &[]), key(&a, None, reads, &[]));
+        // `env!("cargo_manifest_dir")` reads the same variable on Windows only.
+        let lower = Some("cargo_manifest_dir");
+        assert_eq!(
+            key(&a, names, lower, &both) != key(&b, names, lower, &both),
+            cfg!(windows)
+        );
+        // On Windows the list's own variable also matches in lowercase.
+        let lower_var = Some(("sccache_basedirs_verbatim_env_deps", list));
+        assert_eq!(
+            key(&a, lower_var, reads, &both) != key(&b, lower_var, reads, &both),
+            cfg!(windows)
+        );
+        // An empty or invalid value is ignored.
+        #[cfg(unix)]
+        let invalid = <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&[0xff]);
+        #[cfg(windows)]
+        let invalid: &OsStr =
+            &<OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0xd800]);
+        for value in [OsStr::new(""), invalid] {
+            assert_eq!(
+                key(&a, Some((VAR, value)), reads, &both),
+                key(&b, None, reads, &both)
+            );
+        }
     }
 
     #[test_case(true ; "with preprocessor cache")]
@@ -4067,6 +6208,155 @@ proc_macro false
     }
 
     #[test]
+    fn test_command_line_len() {
+        let len = |args: &[&str]| {
+            command_line_len(
+                Path::new("rustc"),
+                &args.iter().map(OsString::from).collect::<Vec<_>>(),
+            )
+        };
+        // The executable alone: its own bytes, a separator and both quotes.
+        assert_eq!(len(&[]), "rustc".len() + 3);
+        // An argument adds its bytes, a separator and both quotes...
+        assert_eq!(len(&["--crate-name"]), len(&[]) + "--crate-name".len() + 3);
+        // ...and an escape for every byte Windows may have to escape.
+        assert_eq!(len(&[r"a\b"]), len(&["axb"]) + 1);
+        assert_eq!(len(&["a\"b"]), len(&["axb"]) + 1);
+    }
+
+    fn long_arguments() -> Vec<OsString> {
+        (0..1000)
+            .map(|i| OsString::from(format!("--cfg=feature=\"some-feature-{i}\"")))
+            .collect()
+    }
+
+    #[test]
+    fn test_arguments_for_spawn() {
+        let rustc = Path::new("rustc");
+        let short = ovec!["--emit", "link", "foo.rs"];
+        let long = long_arguments();
+        let spawn = |arguments: &[OsString], limit: Option<usize>| {
+            arguments_for_spawn(rustc, arguments, limit).unwrap()
+        };
+        // Under the limit, and with no limit at all, the arguments are spawned as they are.
+        let (arguments, file) = spawn(&short, Some(100));
+        assert_eq!(arguments, short);
+        assert!(file.is_none());
+        let (arguments, file) = spawn(&long, None);
+        assert_eq!(arguments, long);
+        assert!(file.is_none());
+        // Over the limit, rustc reads the same arguments back from one `@file`.
+        assert!(command_line_len(rustc, &long) > 32_000);
+        let (arguments, file) = spawn(&long, Some(32_000));
+        let file = file.expect("the arguments went in a response file");
+        assert_eq!(arguments.len(), 1);
+        let path = arguments[0]
+            .to_str()
+            .unwrap()
+            .strip_prefix('@')
+            .expect("the argument names the response file")
+            .to_owned();
+        assert_eq!(Path::new(&path), file.path());
+        let contents = fs::read_to_string(file.path()).unwrap();
+        assert_eq!(split_rust_response_file_args(&contents), long);
+        assert!(command_line_len(rustc, &arguments) <= 32_000);
+    }
+
+    /// An argument a response file would change leaves the command line as it is.
+    #[test]
+    fn test_arguments_for_spawn_keeps_arguments_a_response_file_would_change() {
+        let rustc = Path::new("rustc");
+        let long = long_arguments();
+        let with = |arg: OsString| {
+            let mut arguments = long.clone();
+            arguments.push(arg.clone());
+            let (spawned, file) = arguments_for_spawn(rustc, &arguments, Some(32_000)).unwrap();
+            assert!(file.is_none(), "{arg:?} went in a response file");
+            assert!(spawned == arguments, "{arg:?} was not spawned as it is");
+        };
+        // rustc splits on newlines, trims, skips empty lines and does not expand `@file`.
+        with(OsString::from("--cfg=feature=\"a\nb\""));
+        with(OsString::from("--cfg=feature=\"a\"\r"));
+        with(OsString::from(" --cfg=feature=\"a\""));
+        with(OsString::from("--cfg=feature=\"a\" "));
+        with(OsString::from(""));
+        with(OsString::from("@more-args"));
+        // It reads the file as UTF-8.
+        #[cfg(unix)]
+        with({
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(vec![b'-', b'-', 0x80])
+        });
+        #[cfg(windows)]
+        with({
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[0x2d, 0x2d, 0xd800])
+        });
+        // The same arguments without the one that cannot be written do get a response file.
+        let (_, file) = arguments_for_spawn(rustc, &long, Some(32_000)).unwrap();
+        assert!(file.is_some());
+    }
+
+    /// A crate with a thousand features compiles through a response file that is deleted
+    /// with the command.
+    #[cfg(windows)]
+    #[test]
+    fn test_generate_compile_commands_response_file() {
+        let f = TestFixture::new();
+        let mut args: Vec<OsString> = ovec![
+            "--emit",
+            "link",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib"
+        ];
+        let cfgs: Vec<String> = (0..1000)
+            .map(|i| format!("feature=\"some-feature-{i}\""))
+            .collect();
+        for cfg in &cfgs {
+            args.push(OsString::from("--cfg"));
+            args.push(OsString::from(cfg));
+        }
+        let result = hash_result_with(&f, &args, &[], &[], nothing, MockStorage::new(None, false));
+        let (command, _, _) = result
+            .compilation
+            .generate_compile_commands(&mut dist::PathTransformer::new(), false)
+            .unwrap();
+        let arguments = command.get_arguments();
+        assert_eq!(
+            arguments.len(),
+            1,
+            "spawned with one @file rather than {} arguments",
+            arguments.len()
+        );
+        let path = PathBuf::from(
+            arguments[0]
+                .to_str()
+                .unwrap()
+                .strip_prefix('@')
+                .expect("the argument names a response file"),
+        );
+        let read_back = split_rust_response_file_args(&fs::read_to_string(&path).unwrap());
+        // What rustc reads is the command line that could not be spawned.
+        assert!(command_line_len(Path::new("rustc"), &read_back) > 32_000);
+        for cfg in &cfgs {
+            assert!(
+                read_back.contains(&OsString::from(cfg)),
+                "the compile asked for --cfg {cfg}"
+            );
+        }
+        assert!(read_back.contains(&OsString::from("foo.rs")));
+        assert!(read_back.contains(&OsString::from("foo")));
+        // The file lives as long as the command that names it, and no longer.
+        drop(command);
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn test_parse_arguments_response_file() {
         let td = tempfile::Builder::new()
             .prefix("sccache")
@@ -4078,7 +6368,7 @@ proc_macro false
             .unwrap();
         let arg = format!("@{}", td.path().join("args").display());
         let args: Vec<OsString> = vec![OsString::from(arg)];
-        let result = parse_arguments(&args, td.path());
+        let result = parse_arguments(&args, td.path(), &[], TEST_HOST);
         let parsed = match result {
             CompilerArguments::Ok(args) => args,
             o => panic!("Got unexpected parse result: {:?}", o),
@@ -4089,13 +6379,192 @@ proc_macro false
     }
 
     #[test]
+    fn test_parse_arguments_split_option_at_file() {
+        let parse = |arg: &str| {
+            let args = ovec![
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "lib",
+                "--emit",
+                "link",
+                "--out-dir",
+                "out",
+                arg,
+                "foo.rs"
+            ];
+            parse_arguments(&args, Path::new("."), &[], TEST_HOST)
+        };
+        for arg in [
+            "--diagnostic-width=@args",
+            "--out-dir=@args",
+            "--check-cfg=@args",
+            "-l@args",
+        ] {
+            assert_eq!(
+                CompilerArguments::CannotCache("@", None),
+                parse(arg),
+                "{arg}"
+            );
+        }
+        // `-L@args` is emitted as `-L all=@args`, which rustc does not expand.
+        assert!(matches!(parse("-L@args"), CompilerArguments::Ok(_)));
+    }
+
+    #[test]
     fn test_parse_arguments_response_file_missing() {
         // When the @file cannot be read, the raw @-arg passes through.
         // Without other required flags it becomes the input file, leading
         // to missing --out-dir / --emit etc.
         let cwd = Path::new("/nonexistent");
         let args: Vec<OsString> = vec![OsString::from("@missing_file")];
-        let result = parse_arguments(&args, cwd);
+        let result = parse_arguments(&args, cwd, &[], TEST_HOST);
         assert!(matches!(result, CompilerArguments::CannotCache(..)));
+    }
+
+    #[test]
+    fn test_is_rmeta_artifact_notification() {
+        // rmeta notification
+        assert!(is_rmeta_artifact_notification(
+            br#"{"artifact":"/t/deps/libdep-1234.rmeta","emit":"metadata"}"#
+        ));
+        assert!(is_rmeta_artifact_notification(
+            b"{\"artifact\":\"/t/deps/libdep-1234.rmeta\",\"emit\":\"metadata\"}\n"
+        ));
+        // Paths with JSON escapes: Windows separators, or an escaped quote.
+        assert!(is_rmeta_artifact_notification(
+            br#"{"artifact":"C:\\t\\deps\\libdep-1234.rmeta","emit":"metadata"}"#
+        ));
+        assert!(is_rmeta_artifact_notification(
+            br#"{"artifact":"/t/de\"ps/libdep-1234.rmeta","emit":"metadata"}"#
+        ));
+
+        // not rmeta notification
+        assert!(!is_rmeta_artifact_notification(
+            br#"{"artifact":"/t/deps/libdep-1234.rlib","emit":"link"}"#
+        ));
+        assert!(!is_rmeta_artifact_notification(
+            br#"{"artifact":"/t/deps/dep-1234.d","emit":"dep-info"}"#
+        ));
+        assert!(!is_rmeta_artifact_notification(
+            br#"{"$message_type":"diagnostic","message":"unused variable","level":"warning"}"#
+        ));
+        assert!(!is_rmeta_artifact_notification(b"not json\n"));
+        assert!(!is_rmeta_artifact_notification(b""));
+    }
+
+    #[cfg(feature = "dist-client")]
+    #[test]
+    fn test_write_inputs_parent_dir_components() {
+        use crate::dist::pkg::InputsPackager;
+
+        let tempdir = tempfile::Builder::new()
+            .prefix("sccache_test")
+            .tempdir()
+            .unwrap();
+        let root = tempdir.path();
+
+        fs::create_dir_all(root.join("sysdeps/nptl/bits")).unwrap();
+        fs::create_dir_all(root.join("sysdeps/nptl/bits-other")).unwrap();
+        fs::create_dir_all(root.join("sysdeps/x86/nptl/bits")).unwrap();
+        fs::create_dir_all(root.join("src/sub")).unwrap();
+        fs::create_dir_all(root.join("deps/empty_link_sub")).unwrap();
+        fs::write(root.join("sysdeps/nptl/mod.rs"), b"mod struct_mutex;\n").unwrap();
+        fs::write(
+            root.join("sysdeps/nptl/bits-other/sibling.rs"),
+            b"pub struct Sibling;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("sysdeps/x86/nptl/bits/struct_mutex.rs"),
+            b"pub struct Mutex;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("sysdeps/x86/nptl/bits/cond.rs"),
+            b"pub struct Cond;\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/sub/helper.rs"), b"pub fn h() {}\n").unwrap();
+        fs::write(root.join("src/lib.rs"), b"mod sub;\n").unwrap();
+
+        let packager = RustInputsPackager {
+            env_vars: vec![],
+            crate_link_paths: vec![root.join("deps/empty_link_sub/..")],
+            crate_types: CrateTypes {
+                rlib: true,
+                staticlib: false,
+                proc_macro: false,
+            },
+            inputs: vec![
+                root.join("sysdeps/nptl/mod.rs"),
+                root.join("sysdeps/nptl/bits-other/sibling.rs"),
+                root.join("sysdeps/nptl/bits/../../x86/nptl/bits/struct_mutex.rs"),
+                root.join("sysdeps/nptl/bits/../../x86/nptl/bits/cond.rs"),
+                root.join("src/sub/helper.rs"),
+                root.join("src/sub/../lib.rs"),
+            ],
+            path_transformer: dist::PathTransformer::new(),
+            rlib_dep_reader: None,
+        };
+
+        let mut tar_bytes = vec![];
+        Box::new(packager).write_inputs(&mut tar_bytes).unwrap();
+
+        let mut pt = dist::PathTransformer::new();
+        let mut dist_rel =
+            |rel: &str| PathBuf::from(pt.as_dist(&root.join(rel)).unwrap().trim_start_matches('/'));
+        let bits_dir = dist_rel("sysdeps/nptl/bits");
+        let link_sub_dir = dist_rel("deps/empty_link_sub");
+        let nptl_dir = dist_rel("sysdeps/nptl");
+        let sub_dir = dist_rel("src/sub");
+
+        let mut entries = vec![];
+        for entry in tar::Archive::new(tar_bytes.as_slice()).entries().unwrap() {
+            let entry = entry.unwrap();
+            let header = entry.header();
+            entries.push((
+                entry.path().unwrap().into_owned(),
+                header.entry_type(),
+                header.mode().unwrap(),
+            ));
+        }
+
+        let dir_paths: Vec<_> = entries
+            .iter()
+            .filter(|(_, kind, _)| *kind == tar::EntryType::Directory)
+            .map(|(p, _, mode)| {
+                assert_eq!(mode & 0o700, 0o700);
+                p.clone()
+            })
+            .collect();
+        assert_eq!(
+            dir_paths,
+            vec![
+                link_sub_dir.clone(),
+                sub_dir.clone(),
+                nptl_dir.clone(),
+                bits_dir.clone(),
+            ]
+        );
+
+        let unpack_dir = tempfile::Builder::new()
+            .prefix("sccache_unpack")
+            .tempdir()
+            .unwrap();
+        tar::Archive::new(tar_bytes.as_slice())
+            .unpack(unpack_dir.path())
+            .unwrap();
+
+        assert!(unpack_dir.path().join(&bits_dir).is_dir());
+        assert!(unpack_dir.path().join(&link_sub_dir).is_dir());
+        let unsimplified = unpack_dir
+            .path()
+            .join(&nptl_dir)
+            .join("bits/../../x86/nptl/bits/struct_mutex.rs");
+        assert_eq!(
+            fs::read_to_string(unsimplified).unwrap(),
+            "pub struct Mutex;\n"
+        );
     }
 }

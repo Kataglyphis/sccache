@@ -50,7 +50,7 @@ Before sending anything:
 cargo fmt -- --check
 cargo clippy --locked --all-targets -- -D warnings -A unknown-lints \
     -A clippy::type_complexity -A clippy::new-without-default
-cargo test --locked --lib --bins --tests
+cargo nextest run --locked --lib --bins --tests
 ```
 
 The shared ANTfrastructure CI workflows also upload size, complexity and duplication
@@ -64,6 +64,10 @@ pwsh -File third_party/ANTfrastructure/windows/scripts/Invoke-CodeComplexity.ps1
 ```
 
 Also keep in mind:
+
+- CI runs tests with [cargo-nextest](https://nexte.st), one process per test,
+  in parallel. Don't use fixed ports or shared paths in tests; use the helpers
+  in `tests/helpers` and `tests/harness`.
 
 - MSRV is the `rust-version` in `Cargo.toml` (kept in sync with `README.md` and
   the CI toolchain). Do not use newer language or std features.

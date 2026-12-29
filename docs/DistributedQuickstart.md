@@ -57,7 +57,7 @@ Start the scheduler by running:
 sccache-dist scheduler --config scheduler.conf
 ```
 
-Like the local server, the scheduler process will daemonize itself unless `SCCACHE_NO_DAEMON=1` is set. If the scheduler fails to start you may need to set `SCCACHE_LOG=trace` when starting it to get useful diagnostics.
+Like the local server, the scheduler process will daemonize itself unless `SCCACHE_NO_DAEMON=1` is set. The same command waits up to 60 seconds for the daemon to initialize authentication and bind its listener, and reports startup failures with a nonzero exit status. No separate launcher or manual IPC setup is required; all initialization runs in the daemon. If the scheduler fails to start you may need to set `SCCACHE_LOG=trace` when starting it to get useful diagnostics.
 
 Configure a build server
 ------------------------
@@ -68,8 +68,11 @@ The build server requires [bubblewrap](https://github.com/projectatomic/bubblewr
 
 Create a server.conf file to configure authentication, storage locations, network addresses and the path to bubblewrap. A minimal example looks like:
 ```toml
-# This is where client toolchains will be stored.
-cache_dir = "/tmp/toolchains"
+# This is where client toolchains will be stored. It must be owned by the user
+# running the server and not writable by anyone else, nor be inside a directory
+# others can modify (other than a sticky one such as /tmp). The server creates
+# it with mode 0700 if it is missing, and refuses to start otherwise.
+cache_dir = "/var/lib/sccache-dist/toolchains"
 # The maximum size of the toolchain cache, in bytes.
 # If unspecified the default is 10GB.
 # toolchain_cache_size = 10737418240
@@ -82,7 +85,7 @@ scheduler_url = "https://192.168.1.1"
 [builder]
 type = "overlay"
 # The directory under which a sandboxed filesystem will be created for builds.
-build_dir = "/tmp/build"
+build_dir = "/var/lib/sccache-dist/build"
 # The path to the bubblewrap version 0.3.0+ `bwrap` binary.
 bwrap_path = "/usr/bin/bwrap"
 
@@ -93,7 +96,7 @@ type = "jwt_token"
 token = "my server's token"
 ```
 
-Due to bubblewrap requirements currently the build server *must* be run as root. Start the build server by running:
+Due to bubblewrap requirements currently the build server *must* be run as root. With the overlay builder, the compiles themselves run as `nobody` (uid and gid 65534), so the kernel must let that user create user namespaces (some distributions restrict this with a sysctl or AppArmor), and `nobody` must be able to reach `build_dir`. The server checks this at startup. Start the build server by running:
 ```
 sudo sccache-dist server --config server.conf
 ```

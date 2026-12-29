@@ -2,17 +2,21 @@ x-common-env: &common-env
   RUST_BACKTRACE: full
   RUSTC_WRAPPER: ${SCCACHE_PATH:-/sccache/target/debug/sccache}
   RUST_LOG: debug
+  SCCACHE_LOG: "sccache=debug"
+  SCCACHE_ERROR_LOG: /coverage/sccache.log
   SCCACHE_PATH: ${SCCACHE_PATH:-/sccache/target/debug/sccache}
   LLVM_PROFILE_FILE: ${LLVM_PROFILE_FILE:-}
 
 x-test-runner: &test-runner
   user: "${UID:-1000}:${GID:-1000}"
+  # Empty under docker; "keep-id" under rootless podman (set by the Makefile).
+  userns_mode: "${COMPOSE_USERNS_MODE:-}"
   volumes:
     - ../../:/sccache:ro
     - ../../target/integration-cargo-cache:/usr/local/cargo/registry:rw
     - ../../target/integration-coverage:/coverage:rw
   tmpfs:
-    - /build:exec,uid=${UID:-1000},gid=${GID:-1000},mode=1777
+    - /build:exec,mode=1777
   working_dir: /build
   environment:
     <<: *common-env
@@ -24,7 +28,7 @@ x-health-check: &healthcheck
 
 services:
   redis:
-    image: redis:7-alpine
+    image: docker.io/library/redis:7-alpine
     ports:
       - "6379:6379"
     healthcheck:
@@ -35,7 +39,7 @@ services:
       - redis
 
   memcached:
-    image: memcached:latest
+    image: docker.io/library/memcached:latest
     ports:
       - "11211:11211"
     environment:
@@ -47,12 +51,13 @@ services:
       - test
       - memcached
 
-  minio:
-    image: minio/minio:latest
+  silo:
+    image: docker.io/pgsty/silo:latest
     ports:
       - "9000:9000"
       - "9001:9001"
     environment:
+      # Silo is a MinIO fork and still reads the MINIO_* configuration.
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: minioadmin
     command: server /data --console-address ":9001"
@@ -63,15 +68,15 @@ services:
       - test
       - s3
 
-  minio-setup:
-    image: minio/mc:latest
+  silo-setup:
+    image: docker.io/pgsty/mc:latest
     depends_on:
-      minio:
+      silo:
         condition: service_healthy
     entrypoint: >
       /bin/sh -c "
-      mc alias set myminio http://minio:9000 minioadmin minioadmin;
-      mc mb myminio/test || true;
+      mc alias set silo http://silo:9000 minioadmin minioadmin;
+      mc mb silo/test || true;
       exit 0;
       "
     profiles:
@@ -105,7 +110,7 @@ services:
       - azblob
 
   webdav:
-    image: hacdias/webdav:latest
+    image: docker.io/hacdias/webdav:v6
     ports:
       - "8080:8080"
     volumes:
@@ -118,7 +123,7 @@ services:
 
   test-redis-deprecated:
     <<: *test-runner
-    image: rust:latest
+    image: docker.io/library/rust:latest
     entrypoint: /sccache/tests/integration/scripts/test-backend.sh
     depends_on:
       redis:
@@ -134,7 +139,7 @@ services:
 
   test-redis:
     <<: *test-runner
-    image: rust:latest
+    image: docker.io/library/rust:latest
     entrypoint: /sccache/tests/integration/scripts/test-backend.sh
     depends_on:
       redis:
@@ -150,7 +155,7 @@ services:
 
   test-memcached-deprecated:
     <<: *test-runner
-    image: rust:latest
+    image: docker.io/library/rust:latest
     entrypoint: /sccache/tests/integration/scripts/test-backend.sh
     depends_on:
       memcached:
@@ -166,7 +171,7 @@ services:
 
   test-memcached:
     <<: *test-runner
-    image: rust:latest
+    image: docker.io/library/rust:latest
     entrypoint: /sccache/tests/integration/scripts/test-backend.sh
     depends_on:
       memcached:
@@ -182,17 +187,17 @@ services:
 
   test-s3:
     <<: *test-runner
-    image: rust:latest
+    image: docker.io/library/rust:latest
     entrypoint: /sccache/tests/integration/scripts/test-backend.sh
     depends_on:
-      minio:
+      silo:
         condition: service_healthy
-      minio-setup:
+      silo-setup:
         condition: service_completed_successfully
     environment:
       <<: *common-env
       SCCACHE_BUCKET: test
-      SCCACHE_ENDPOINT: http://minio:9000/
+      SCCACHE_ENDPOINT: http://silo:9000/
       SCCACHE_REGION: us-east-1
       AWS_ACCESS_KEY_ID: minioadmin
       AWS_SECRET_ACCESS_KEY: minioadmin
@@ -205,7 +210,7 @@ services:
 
   test-azblob:
     <<: *test-runner
-    image: rust:latest
+    image: docker.io/library/rust:latest
     entrypoint: /sccache/tests/integration/scripts/test-backend.sh
     depends_on:
       azurite:
@@ -224,7 +229,7 @@ services:
 
   test-webdav:
     <<: *test-runner
-    image: rust:latest
+    image: docker.io/library/rust:latest
     entrypoint: /sccache/tests/integration/scripts/test-backend.sh
     depends_on:
       - webdav
@@ -241,7 +246,7 @@ services:
 
   test-gcc:
     <<: *test-runner
-    image: gcc:latest
+    image: docker.io/library/gcc:latest
     entrypoint: /sccache/tests/integration/scripts/test-gcc.sh
     environment:
       <<: *common-env
@@ -250,9 +255,20 @@ services:
       - test
       - gcc
 
+  test-file-prefix-map:
+    <<: *test-runner
+    image: docker.io/library/gcc:latest
+    entrypoint: /sccache/tests/integration/scripts/test-file-prefix-map.sh
+    environment:
+      <<: *common-env
+      SCCACHE_DIR: /build/sccache
+    profiles:
+      - test
+      - file-prefix-map
+
   test-clang:
     <<: *test-runner
-    image: silkeh/clang:21-trixie
+    image: docker.io/silkeh/clang:21-trixie
     entrypoint: /sccache/tests/integration/scripts/test-clang.sh
     environment:
       <<: *common-env
@@ -261,9 +277,20 @@ services:
       - test
       - clang
 
+  test-thinlto:
+    <<: *test-runner
+    image: docker.io/silkeh/clang:21-trixie
+    entrypoint: /sccache/tests/integration/scripts/test-thinlto.sh
+    environment:
+      <<: *common-env
+      SCCACHE_DIR: /build/sccache
+    profiles:
+      - test
+      - thinlto
+
   test-cmake:
     <<: *test-runner
-    image: silkeh/clang:21-trixie
+    image: docker.io/silkeh/clang:21-trixie
     entrypoint: /sccache/tests/integration/scripts/test-cmake.sh
     environment:
       <<: *common-env
@@ -300,7 +327,7 @@ services:
 
   test-autotools:
     <<: *test-runner
-    image: gcc:latest
+    image: docker.io/library/gcc:latest
     entrypoint: /sccache/tests/integration/scripts/test-autotools.sh
     environment:
       <<: *common-env
@@ -311,7 +338,7 @@ services:
 
   test-coverage:
     <<: *test-runner
-    image: rust:latest
+    image: docker.io/library/rust:latest
     entrypoint: /sccache/tests/integration/scripts/test-coverage.sh
     environment:
       <<: *common-env
@@ -322,7 +349,7 @@ services:
 
   test-zstd:
     <<: *test-runner
-    image: rust:latest
+    image: docker.io/library/rust:latest
     entrypoint: /sccache/tests/integration/scripts/test-zstd.sh
     environment:
       <<: *common-env
@@ -333,16 +360,16 @@ services:
 
   test-basedirs:
     <<: *test-runner
-    image: gcc:latest
+    image: docker.io/library/gcc:latest
     entrypoint: /sccache/tests/integration/scripts/test-basedirs.sh
     depends_on:
       redis:
         condition: service_healthy
       memcached:
         condition: service_healthy
-      minio:
+      silo:
         condition: service_healthy
-      minio-setup:
+      silo-setup:
         condition: service_completed_successfully
       azurite:
         condition: service_healthy
@@ -356,16 +383,16 @@ services:
 
   test-multilevel:
     <<: *test-runner
-    image: rust:latest
+    image: docker.io/library/rust:latest
     entrypoint: /sccache/tests/integration/scripts/test-multilevel.sh
     depends_on:
       redis:
         condition: service_healthy
       memcached:
         condition: service_healthy
-      minio:
+      silo:
         condition: service_healthy
-      minio-setup:
+      silo-setup:
         condition: service_completed_successfully
       azurite:
         condition: service_healthy
@@ -379,16 +406,16 @@ services:
 
   test-multilevel-chain:
     <<: *test-runner
-    image: rust:latest
+    image: docker.io/library/rust:latest
     entrypoint: /sccache/tests/integration/scripts/test-multilevel-chain.sh
     depends_on:
       redis:
         condition: service_healthy
       memcached:
         condition: service_healthy
-      minio:
+      silo:
         condition: service_healthy
-      minio-setup:
+      silo-setup:
         condition: service_completed_successfully
     profiles:
       - test
